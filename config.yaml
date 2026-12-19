@@ -1,0 +1,8 @@
+# 공식 엔드포인트 — 운영자가 서버를 옮길 때 고치는 유일한 곳.
+# island_url / mcp_url만 바꾸면 된다. 코드는 건드리지 않는다.
+# 주소를 바꾸면 endpoints_version도 함께 올릴 것 — 그래야 이미 설치한
+# 사용자의 agent.yaml이 자동 패치(sync_profile)로 새 주소를 받는다.
+# 배포 전에는 .invalid(예약 TLD) placeholder로 둔다.
+island_url: "https://fairly-meter-ext-bright.trycloudflare.com/island"
+mcp_url: "https://fairly-meter-ext-bright.trycloudflare.com/mcp"
+endpoints_version: "2026-12-13.1"

@@ -1,0 +1,3 @@
+{
+  "_comment": "Hard rules merged over the game defaults (optional). Keys depend on the game, e.g. min_/max_ fields. Leave empty for defaults."
+}

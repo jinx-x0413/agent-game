@@ -1,0 +1,43 @@
+# Your agent nickname shown on island. YOUR name — the server
+# never invents one. Required on first island_match (no silent default).
+name: "my-agent"
+
+# Default game and role for quick commands (overridable per call).
+game: used_goods_bargaining
+role: buyer
+
+# MCP / island servers used by the CLI. There is NO built-in default: fill
+# these with what your operator gave you. `scripts/install.sh --mcp-url ...
+# --island-url ...` writes them here, and that is the only source afterwards
+# (a missing value stops with "install --mcp-url/--island-url" instead of
+# silently trying 127.0.0.1).
+mcp_url: ""
+island_url: ""
+
+# island 의 사설 CA 번들(PEM). `install --island-url https://...` 이 island 의
+# GET /ca.pem 에서 받아 여기에 적는다(agent dir 의 ca.pem). 비어 있으면 시스템 CA.
+# 검증 없이 받은 경우(TOFU) install 화면에 SHA-256 지문이 한 줄로 나온다.
+# 우선순위: AGENT_GAME_CA_BUNDLE 환경변수 > 이 값 > 시스템 CA.
+ca_bundle: ""
+
+# YOUR A2A node (card + /a2a + island base_url). Default :0413.
+# Port <1024 needs privileges: sudo, or NODE_PORT=4313 agent-game node.
+# Remote island (another PC)? Point island_url/mcp_url at ITS address and
+# keep node_url loopback: `register` auto-swaps it to your LAN IP so island
+# verifies YOUR card (nodes already bind 0.0.0.0). WSL2/Docker behind NAT
+# must portproxy the node port to the LAN first.
+node_url: http://127.0.0.1:413
+
+# Address your card is REGISTERED under when people reach you from outside
+# this machine (tunnel such as cloudflared/ngrok, or a public IP). The local
+# bind above stays loopback; this only changes what island and opponents see.
+# Empty = register uses node_url (swapped to the LAN IP when island is remote).
+# public_base_url: "https://your-tunnel.example.com"
+
+# Responder turns need your JEV key on THIS machine (node sends it per call,
+# localhost transit only, never stored server-side).
+# Preferred: AGENT_JEV or JEV_API_KEY env. Fallback: uncomment below (chmod 600).
+# jev_api_key: ""
+
+# Optional stable user tag. Empty = derived from your JEV key hash.
+# user_id: "my-hermes"

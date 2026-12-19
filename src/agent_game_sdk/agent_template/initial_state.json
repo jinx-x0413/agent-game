@@ -1,0 +1,3 @@
+{
+  "_comment": "Opening terms (optional). If set, keys MUST exist in the game's terms_schema. Leave empty to use game defaults."
+}

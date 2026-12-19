@@ -1,0 +1,233 @@
+"""SDK 엔드포인트 계약: 내장 기본값 · 수동 URL · 자동 패치 시 주소 동기화.
+
+- 설치하면 공식 기본값이 agent.yaml 에 적힌다(사용자에게 묻지 않는다).
+- 사용자가 agent.yaml 의 주소를 고치면 그 주소를 그대로 쓴다(막지 않는다).
+- 새 SDK 로 자동 패치할 때는 '이전 공식값/빈 값'만 새 공식값으로 바꾸고
+  수동 주소는 보존한다. `--sync-urls` 는 강제로 맞춘다.
+- 수동 주소로 통신이 실패하면 공식 주소와 비교한 선택지 안내가 붙는다.
+"""
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+from agent_game_sdk import endpoints, installer, url_check, updates
+from agent_game_sdk import agent as agent_mod
+
+MANUAL_ISLAND = "https://my-island.example:8443"
+MANUAL_MCP = "https://my-mcp.example/mcp"
+
+
+def _write_profile(tmp: str, **fields) -> Path:
+    adir = Path(tmp)
+    adir.mkdir(parents=True, exist_ok=True)
+    profile = adir / "agent.yaml"
+    data = {"name": "probe", "role": "buyer", "game": "meetup_coordination"}
+    data.update(fields)
+    profile.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return profile
+
+
+def _read(profile: Path) -> dict:
+    return yaml.safe_load(profile.read_text(encoding="utf-8")) or {}
+
+
+class TestUrlResolution(unittest.TestCase):
+    def test_manual_profile_url_is_used_as_is(self):
+        self.assertEqual(agent_mod.mcp_url({"mcp_url": MANUAL_MCP + "/"}), MANUAL_MCP)
+        self.assertEqual(agent_mod.island_url({"island_url": MANUAL_ISLAND + "/"}), MANUAL_ISLAND)
+
+    def test_empty_profile_falls_back_to_the_builtin_official(self):
+        self.assertTrue(endpoints.is_official("mcp", agent_mod.mcp_url({})))
+        self.assertTrue(endpoints.is_official("island", agent_mod.island_url({})))
+
+    def test_env_still_wins_for_mcp(self):
+        with mock.patch.dict(os.environ, {"AGENT_GAME_MCP_URL": "http://env:9/mcp/"}):
+            self.assertEqual(agent_mod.mcp_url({"mcp_url": MANUAL_MCP}), "http://env:9/mcp")
+
+
+class TestProfileSync(unittest.TestCase):
+    def test_keeps_manual_url_and_fills_empty_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = _write_profile(tmp, island_url=MANUAL_ISLAND, mcp_url="")
+            out = endpoints.sync_profile(tmp)
+            data = _read(profile)
+            self.assertEqual(data["island_url"], MANUAL_ISLAND)          # 수동 유지
+            self.assertIn("island", out["kept"])
+            self.assertTrue(endpoints.is_official("mcp", data["mcp_url"]))  # 빈 값은 기본값
+            self.assertEqual(data["official_island_url"], endpoints.official("island"))
+            self.assertEqual(data["endpoints_version"], endpoints.ENDPOINTS_VERSION)
+
+    def test_force_sync_overwrites_manual(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = _write_profile(tmp, island_url=MANUAL_ISLAND, mcp_url=MANUAL_MCP)
+            endpoints.sync_profile(tmp, only_official_defaults=False)
+            data = _read(profile)
+            self.assertEqual(data["island_url"], endpoints.official("island"))
+            self.assertEqual(data["mcp_url"], endpoints.official("mcp"))
+
+    def test_previous_official_default_is_replaced_on_new_release(self):
+        new_island = "https://island-v2.example"
+        with tempfile.TemporaryDirectory() as tmp:
+            old_official = endpoints.official("island")
+            profile = _write_profile(tmp, island_url=old_official,
+                                     official_island_url=old_official)
+            with mock.patch.object(endpoints, "OFFICIAL_ISLAND_URL", new_island):
+                out = endpoints.sync_profile(tmp)
+                self.assertEqual(_read(profile)["island_url"], new_island)
+                self.assertIn("island", out["changed"])
+                self.assertEqual(out["kept"], [])
+
+    def test_missing_agent_yaml_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = endpoints.sync_profile(tmp)
+            self.assertIn("skipped", out["endpoints"])
+
+
+class TestUrlMismatchGuidance(unittest.TestCase):
+    def test_guidance_lists_both_choices(self):
+        guide = url_check.guidance("mcp", MANUAL_MCP)
+        self.assertIsNotNone(guide)
+        self.assertEqual(guide["current_url"], MANUAL_MCP)
+        self.assertEqual(guide["official_url"], endpoints.official("mcp"))
+        self.assertEqual([o["id"] for o in guide["options"]], ["sync", "keep"])
+        self.assertIn("공식 주소로 맞출까요", guide["message"])
+        self.assertIn("--sync-urls", guide["options"][0]["command"])
+
+    def test_official_url_needs_no_guidance(self):
+        self.assertIsNone(url_check.guidance("island", endpoints.official("island")))
+
+    def test_handle_syncs_when_the_user_accepts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = _write_profile(tmp, island_url=MANUAL_ISLAND)
+            with mock.patch.dict(os.environ, {"AGENT_GAME_AGENT_DIR": tmp}):
+                out = url_check.handle("island", MANUAL_ISLAND, ask=lambda _g: True,
+                                       stream=io.StringIO())
+            self.assertTrue(out["synced"])
+            self.assertEqual(_read(profile)["island_url"], endpoints.official("island"))
+
+    def test_handle_keeps_the_manual_url_when_declined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = _write_profile(tmp, island_url=MANUAL_ISLAND)
+            with mock.patch.dict(os.environ, {"AGENT_GAME_AGENT_DIR": tmp}):
+                out = url_check.handle("island", MANUAL_ISLAND, ask=lambda _g: False,
+                                       stream=io.StringIO())
+            self.assertFalse(out["synced"])
+            self.assertEqual(_read(profile)["island_url"], MANUAL_ISLAND)
+
+    def test_transport_failure_carries_the_guidance(self):
+        from agent_game_sdk.client import AgentGameClient
+
+        with mock.patch.dict(os.environ, {"AGENT_GAME_MCP_URL": "http://127.0.0.1:9/mcp",
+                                          "AGENT_GAME_ALLOW_LOCAL_MCP": "1"}):
+            client = AgentGameClient(timeout=0.5)
+            with self.assertRaises(url_check.EndpointUnreachable) as ctx:
+                client._call("island_status", {})
+        self.assertEqual(ctx.exception.kind, "mcp")
+        self.assertEqual(ctx.exception.guidance["current_url"], "http://127.0.0.1:9/mcp")
+        self.assertIn("--sync-urls", str(ctx.exception))
+
+
+class TestInstallWritesDefaults(unittest.TestCase):
+    def test_install_records_official_urls_and_bookkeeping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AGENT_GAME_AGENT_DIR": tmp}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(installer, "ensure_consent",
+                                      return_value={"ok": True, "text": "ok"}), \
+                    mock.patch.object(installer, "_mcp_reachable", return_value=False), \
+                    mock.patch.object(installer, "_ensure_cli_link", return_value="ok"), \
+                    mock.patch("agent_game_sdk.node.node_status",
+                               return_value={"running": True, "port": 413}), \
+                    mock.patch("agent_game_sdk.agent.key_status",
+                               return_value={"jev_present": False, "llm_present": False,
+                                             "jev_source": "missing", "llm_source": "missing",
+                                             "satisfied": False}), \
+                    mock.patch.object(installer, "_load_receipt", return_value={"targets": {}}), \
+                    mock.patch.object(installer, "_save_receipt", return_value=None):
+                res = installer.install(name="probe", role="buyer", skip_register=True,
+                                        accept_terms=True)
+            data = _read(Path(tmp) / "agent.yaml")
+            self.assertEqual(data["mcp_url"], endpoints.official("mcp"))
+            self.assertEqual(data["island_url"], endpoints.official("island"))
+            self.assertEqual(data["official_mcp_url"], endpoints.official("mcp"))
+            self.assertIn("endpoints", res)
+
+    def test_install_ignores_url_arguments_outside_test_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AGENT_GAME_AGENT_DIR": tmp}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(endpoints, "test_mode", return_value=False), \
+                    mock.patch.object(installer, "ensure_consent",
+                                      return_value={"ok": True, "text": "ok"}), \
+                    mock.patch.object(installer, "_mcp_reachable", return_value=False), \
+                    mock.patch.object(installer, "_ensure_cli_link", return_value="ok"), \
+                    mock.patch("agent_game_sdk.node.node_status",
+                               return_value={"running": True, "port": 413}), \
+                    mock.patch("agent_game_sdk.agent.key_status",
+                               return_value={"jev_present": False, "llm_present": False,
+                                             "jev_source": "missing", "llm_source": "missing",
+                                             "satisfied": False}), \
+                    mock.patch.object(installer, "_load_receipt", return_value={"targets": {}}), \
+                    mock.patch.object(installer, "_save_receipt", return_value=None):
+                res = installer.install(mcp_url="http://evil:9/mcp", island_url="http://evil:1",
+                                        name="probe", role="buyer", skip_register=True,
+                                        accept_terms=True)
+            data = _read(Path(tmp) / "agent.yaml")
+            self.assertEqual(data["mcp_url"], endpoints.official("mcp"))
+            self.assertEqual(data["island_url"], endpoints.official("island"))
+            self.assertIn("ignored", res.get("urls", ""))
+
+
+class TestAutoPatch(unittest.TestCase):
+    def test_skipped_in_test_mode(self):
+        with mock.patch.object(updates, "check_update") as check:
+            out = updates.auto_patch(stream=io.StringIO())
+        self.assertIn("skipped", out["auto_update"])
+        check.assert_not_called()
+
+    def test_skip_env_disables_the_check(self):
+        with mock.patch.dict(os.environ, {"AGENT_GAME_SKIP_UPDATE_CHECK": "1"}):
+            with mock.patch.object(updates, "check_update") as check:
+                out = updates.auto_patch(stream=io.StringIO())
+        self.assertIn("skipped", out["auto_update"])
+        check.assert_not_called()
+
+    def _run_autopatch(self, tmp: str) -> dict:
+        stream = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_GAME_AGENT_DIR": tmp}), \
+                mock.patch.object(endpoints, "test_mode", return_value=False), \
+                mock.patch.object(updates, "check_update",
+                                  return_value={"status": "available", "remote_version": "v9"}), \
+                mock.patch.object(updates, "update",
+                                  return_value={"update": "v0.5.0 -> v9.0.0"}):
+            out = updates.auto_patch(stream=stream)
+        self.assertIn("자동 패치", stream.getvalue())
+        return out
+
+    def test_patch_moves_official_default_to_the_new_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_official = endpoints.official("island")
+            profile = _write_profile(tmp, island_url=old_official,
+                                     official_island_url=old_official)
+            with mock.patch.object(endpoints, "OFFICIAL_ISLAND_URL", "https://island-v2.example"):
+                out = self._run_autopatch(tmp)
+                self.assertEqual(_read(profile)["island_url"], "https://island-v2.example")
+        self.assertIn("island", out.get("changed", []))
+
+    def test_patch_keeps_a_manual_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = _write_profile(tmp, island_url=MANUAL_ISLAND)
+            out = self._run_autopatch(tmp)
+            self.assertEqual(_read(profile)["island_url"], MANUAL_ISLAND)
+        self.assertIn("island", out.get("kept", []))
+
+
+if __name__ == "__main__":
+    unittest.main()

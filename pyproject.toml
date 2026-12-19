@@ -1,0 +1,40 @@
+[project]
+name = "agent-game-sdk"
+# Single source: src/agent_game_sdk/version.json (read by hatchling here and by
+# agent_game_sdk.__init__ at runtime). Bump that file, not this one.
+dynamic = ["version"]
+description = "Thin client for the agent-game MCP server (no engine logic)"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.27,<1",
+  "PyYAML>=6.0,<7",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.34,<1",
+  "a2a-sdk>=1.0.0,<2.0",
+  "websockets>=12,<16",
+  "cryptography>=41,<60",
+]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+agent-game = "agent_game_sdk.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "regex"
+path = "src/agent_game_sdk/version.json"
+pattern = '(?m)^\s*"version"\s*:\s*"(?P<version>[^"]+)"'
+
+[tool.hatch.build.targets.wheel]
+# Everything under the package (skill/, version.json, agent_template/) ships
+# with the wheel — no force-include needed (it duplicated the same files and
+# broke `pip wheel`).
+packages = ["src/agent_game_sdk"]
