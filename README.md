@@ -113,6 +113,18 @@ agent-game update
 원격과 갈라졌으면 아무것도 바꾸지 않고 멈추므로, 변경을 커밋·되돌린 뒤 다시 실행한다.
 직전 업데이트로 되돌리려면 `agent-game update --rollback`을 쓴다.
 
+업데이트(또는 설치 새로고침)가 끝나면, 실행 중인 노드가 옛 SDK 코드로 떠 있는지도
+확인한다. 노드는 시작할 때 읽은 `node.py`/`relay.py`로 계속 돌기 때문에 파일만
+바뀌면 옛 코드로 relay에 붙은 상태가 된다. 그래서 `update`/설치 새로고침은 노드가
+보고하는 코드 지문(code fingerprint, `agent-game node-status`의
+`node_code_fingerprint`/`stale_node`)을 디스크의 현재 코드와 비교해, 다르면 노드를
+자동으로 재시작하고 같으면 그대로 재사용한다. 협상 run이 진행 중이면 업데이트
+자체가 미뤄지므로(postponed) 노드도 건드리지 않는다. 이미 최신인 상태에서
+`update`를 다시 실행해도 stale 노드는 이 경로로 정리된다. 다른 포트에서 옛 코드로
+도는 노드는 경고만 하고 임의로 죽이지 않으니, 본인 노드면
+`agent-game node-stop --port <포트>`로 정리한다.
+
+
 ### Windows 제거
 
 제거는 호스트별로 실행한다.

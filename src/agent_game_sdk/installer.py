@@ -1003,14 +1003,20 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
         # 옛 자기서명 인증서를 들고 있는 노드(검증 불가/디스크 인증서와
         # 불일치)나 이번 설치에서 새로 발급된 인증서는 재시작해야 반영된다.
         # "already up"으로 넘기면 island 카드 검증이 계속 실패한다.
+        # 업데이트 전 코드로 떠 있는 노드(stale_node)도 마찬가지다 — 파일만
+        # 바뀌고 프로세스는 옛 node.py/relay.py 로 relay 에 붙어 있다.
+        _code_stale = bool(st.get("running") and st.get("stale_node"))
         _stale = bool(st.get("running") and (
-            st.get("tls_unverified")
+            _code_stale
+            or st.get("tls_unverified")
             or node_tls_state.get("status") == "issued"
             or _node.serving_cert_stale(None, int(st.get("port") or 0))))
         if st.get("running") and _stale:
+            _why = ("sdk code updated" if _code_stale
+                    else "cert refreshed at install")
             _rs = _node.node_restart(None, int(st.get("port") or 0),
-                                     reason="cert refreshed at install")
-            res["node"] = (f"restarted (cert refreshed): pid {_rs.get('pid')} "
+                                     reason=_why)
+            res["node"] = (f"restarted ({_why}): pid {_rs.get('pid')} "
                            f"serving={_rs.get('serving')}"
                            if _rs.get("restarted") else
                            f"FAILED restart: {_rs.get('error')} {_rs.get('hint', '')}".rstrip())
@@ -1018,7 +1024,8 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
                 effective_port = int(_rs.get("port") or port)
         elif st.get("running"):
             pid = st.get("pid") or "unknown (pre-pid node — visible in node-list)"
-            res["node"] = f"already up (:{st['port']}, pid {pid})"
+            res["node"] = (f"already up (:{st['port']}, pid {pid}, "
+                           f"current SDK code) — reused")
         else:
             started = _node.node_start(None, port, fallback=(node_port == 0))
             res["node"] = str(started)

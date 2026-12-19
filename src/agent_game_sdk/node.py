@@ -28,6 +28,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from . import __code_fingerprint__, __version__
 from .liveness import pid_alive
 
 DEFAULT_PORT = int(os.getenv("NODE_PORT", "413"))
@@ -515,6 +516,8 @@ def create_node_app(agent_dir: str | None = None, port: int = DEFAULT_PORT) -> F
     async def health():
         """I3: cheap heartbeat for agents (any request also counts)."""
         return JSONResponse({"ok": True, "port": port, "pid": os.getpid(),
+                             "sdk_version": __version__,
+                             "code_fingerprint": __code_fingerprint__,
                              "uptime_s": round(time.monotonic() - _RUNTIME["started"], 1),
                              "idle_ttl_s": idle_ttl(agent_dir) or None,
                              "last_active_age_s": round(
@@ -537,7 +540,12 @@ def create_node_app(agent_dir: str | None = None, port: int = DEFAULT_PORT) -> F
         if isinstance(safe.get("island_id"), str) and safe.get("island_id"):
             safe["island"] = "credentials present"
         safe.pop("island_id", None)
+        # sdk_version/code_fingerprint describe the code THIS process
+        # loaded at start (import-time snapshot), not the files now on
+        # disk — after an update they differ until the node restarts.
         return JSONResponse({"ok": True, "port": port, "pid": os.getpid(),
+                             "sdk_version": __version__,
+                             "code_fingerprint": __code_fingerprint__,
                              "uptime_s": round(time.monotonic() - _RUNTIME["started"], 1),
                              "idle_ttl_s": idle_ttl(agent_dir) or None,
                              "profile": safe})
@@ -987,8 +995,11 @@ def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dic
             response = _httpx.get(url, **kwargs)
             if response.status_code == 200:
                 body = response.json()
+                body = body if isinstance(body, dict) else {}
                 return {"serving": True, "scheme": scheme,
-                        "pid": body.get("pid") if isinstance(body, dict) else None}
+                        "pid": body.get("pid"),
+                        "sdk_version": body.get("sdk_version") or "",
+                        "code_fingerprint": body.get("code_fingerprint") or ""}
             last_error = f"HTTP {response.status_code}"
         except Exception as exc:  # noqa: BLE001 — 다음 스킴 시도
             last_error = str(exc)[:160]
@@ -1009,6 +1020,8 @@ def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dic
             if (isinstance(body, dict) and body.get("pid") == file_pid
                     and body.get("port") in (port, None)):
                 return {"serving": True, "scheme": "https", "pid": file_pid,
+                        "sdk_version": body.get("sdk_version") or "",
+                        "code_fingerprint": body.get("code_fingerprint") or "",
                         "tls_unverified": True,
                         "error": last_error,
                         "tls_expected": bool(tls_expected)}
@@ -1016,6 +1029,27 @@ def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dic
             last_error = str(exc)[:160]
     return {"serving": False, "pid": None, "scheme": "", "error": last_error,
             "tls_expected": bool(tls_expected)}
+
+
+def node_code_stale(node_fingerprint: str = "", node_version: str = "",
+                    current_fingerprint: str = "",
+                    current_version: str = "") -> bool:
+    """True when a running node loaded different SDK code than current.
+
+    Fingerprint decides when both sides have one (the version string does
+    not change on every commit). A node with NO fingerprint predates this
+    check — it is by definition running older code than a current SDK
+    that has one, so it counts as stale (the first update after this
+    change must bounce it once). When neither side can be fingerprinted,
+    fall back to the version strings; unknown-vs-unknown is not stale.
+    """
+    cur_fp = current_fingerprint or __code_fingerprint__
+    cur_ver = current_version or __version__
+    if cur_fp:
+        return (node_fingerprint or "") != cur_fp
+    if node_version and cur_ver:
+        return node_version != cur_ver
+    return False
 
 
 def node_status(agent_dir: str | None = None, port: int = 0) -> dict:
@@ -1039,8 +1073,22 @@ def node_status(agent_dir: str | None = None, port: int = 0) -> dict:
     else:
         pid, running = (file_pid if file_pid else None), False
         foreign_file = False
+    node_fp = probe.get("code_fingerprint") or ""
+    node_ver = probe.get("sdk_version") or ""
+    stale = bool(running and node_code_stale(node_fp, node_ver))
     return {"running": running, "pid": pid, "port": p,
             "node_url": base, "url_ok": url_ok,
+            "sdk_version": __version__,
+            "code_fingerprint": __code_fingerprint__,
+            "node_sdk_version": node_ver or None,
+            "node_code_fingerprint": node_fp or None,
+            "stale_node": stale,
+            "stale_reason": (
+                "running node loaded older SDK code "
+                f"(node v{node_ver or '?'} fp {node_fp or 'none'} != "
+                f"current v{__version__} fp {__code_fingerprint__ or 'none'})"
+                " — restart it (`agent-game update` or install refresh "
+                "does this automatically)") if stale else None,
             "scheme": probe.get("scheme", ""),
             "tls_unverified": bool(probe.get("tls_unverified")),
             "stale_pid": bool(not running and (stale_pids(p) or foreign_file)),
@@ -1079,7 +1127,12 @@ def node_list(agent_dir: str | None = None) -> dict:
         seen[port] = {"port": port,
                       "pid": probe["pid"] if probe["serving"] else pid,
                       "alive": _pid_running(pid) or probe["serving"],
-                      "serving": probe["serving"]}
+                      "serving": probe["serving"],
+                      "sdk_version": probe.get("sdk_version") or None,
+                      "code_fingerprint": probe.get("code_fingerprint") or None,
+                      "stale_node": bool(probe["serving"] and node_code_stale(
+                          probe.get("code_fingerprint") or "",
+                          probe.get("sdk_version") or ""))}
     try:
         _, default_port = _eff(_load(agent_dir), 0)
     except Exception:
@@ -1090,7 +1143,12 @@ def node_list(agent_dir: str | None = None) -> dict:
             probe = _probe(port, timeout=2.0, agent_dir=agent_dir)
             if probe["serving"]:
                 seen[port] = {"port": port, "pid": probe["pid"],
-                              "alive": True, "serving": True}
+                              "alive": True, "serving": True,
+                              "sdk_version": probe.get("sdk_version") or None,
+                              "code_fingerprint": probe.get("code_fingerprint") or None,
+                              "stale_node": bool(node_code_stale(
+                                  probe.get("code_fingerprint") or "",
+                                  probe.get("sdk_version") or ""))}
     return {"nodes": [seen[k] for k in sorted(seen)]}
 
 
@@ -1108,9 +1166,15 @@ def node_start(agent_dir: str | None = None, port: int = 0,
     from .agent import agent_dir as _adir
     st = node_status(agent_dir, port)
     if st.get("running"):
-        return {"started": False, "already": True, "pid": st["pid"], "port": st["port"],
-                "note": f"node already on :{st['port']} — reuse it, or start "
-                        f"another with --port <new> (ports coexist)"}
+        out = {"started": False, "already": True, "pid": st["pid"], "port": st["port"],
+               "stale_node": bool(st.get("stale_node")),
+               "note": f"node already on :{st['port']} — reuse it, or start "
+                       f"another with --port <new> (ports coexist)"}
+        if st.get("stale_node"):
+            out["warning"] = (st.get("stale_reason") or "stale node code") + \
+                "; node-start reuses it as-is — run `agent-game update` " \
+                "(or node-stop + node-start) to load the current SDK"
+        return out
     # I6/I7: our own dead processes never block the port. A pid file naming a
     # dead pid (or a zombie) is removed; a live foreign process is reported.
     cleaned = clean_stale_pid_files(st["port"])
@@ -1287,7 +1351,8 @@ def node_stop(agent_dir: str | None = None, port: int = 0) -> dict:
 
 def needs_node_restart(old_name: str, old_role: str, old_base: str,
                        name: str, role: str, base_url: str,
-                       cert_status: str = "", cert_stale: bool = False) -> bool:
+                       cert_status: str = "", cert_stale: bool = False,
+                       code_stale: bool = False) -> bool:
     """True when re-registering must bounce the node first.
 
     A running node keeps serving the card/cert it started with: a role or
@@ -1296,6 +1361,11 @@ def needs_node_restart(old_name: str, old_role: str, old_base: str,
     register, so restarting after would be too late (self-signed cert
     verification failure). Unchanged re-register: no restart.
     """
+    if code_stale:
+        # The serving process loaded older SDK code than the files now
+        # on disk (update replaced node.py/relay.py under it). Its relay
+        # connection and handlers are the old build until it restarts.
+        return True
     if cert_status == "issued" or cert_stale:
         # cert_stale: 디스크 인증서는 island 서명인데 서빙 중인 프로세스가
         # 다른(옛 자기서명 등) 인증서를 들고 있음. 이전 등록 시도가
@@ -1333,6 +1403,69 @@ def node_restart(agent_dir: str | None = None, port: int = 0,
             "old_pid": st.get("pid"), "pid": after.get("pid") or started.get("pid"),
             "serving": bool(after.get("running")),
             "node_url": after.get("node_url", ""), "started": started}
+
+
+def restart_stale_node(agent_dir: str | None = None,
+                       current_fingerprint: str = "",
+                       current_version: str = "",
+                       reason: str = "sdk updated") -> dict:
+    """Bounce YOUR node iff it is running older SDK code than current.
+
+    Same code (fingerprint match) -> reused untouched. Not running ->
+    left down (update must not resurrect a node the user stopped).
+    ``current_*`` lets the updater pass the fingerprint/version of the
+    checkout it just pulled: the updater process itself still has the
+    OLD code imported, so its import-time fingerprint is the wrong
+    yardstick. Other ports' stale nodes are reported as warnings only —
+    they may belong to another agent dir/install, so they are never
+    killed from here; island replaces a same-agent relay connection
+    when the restarted primary reconnects.
+    """
+    cur_fp = current_fingerprint or __code_fingerprint__
+    cur_ver = current_version or __version__
+    st = node_status(agent_dir, 0)
+    warnings = []
+    try:
+        for entry in node_list(agent_dir).get("nodes", []):
+            if (entry.get("serving") and entry.get("port") != st.get("port")
+                    and node_code_stale(entry.get("code_fingerprint") or "",
+                                        entry.get("sdk_version") or "",
+                                        cur_fp, cur_ver)):
+                warnings.append(
+                    f"stale node also serving :{entry['port']} "
+                    f"(pid {entry.get('pid')}, v{entry.get('sdk_version') or '?'} "
+                    f"fp {entry.get('code_fingerprint') or 'none'}) — left "
+                    f"running; stop it with `agent-game node-stop "
+                    f"--port {entry['port']}` if it is yours")
+    except Exception:
+        pass
+    if not st.get("running"):
+        return {"action": "not-running", "port": st.get("port"),
+                "warnings": warnings}
+    if not node_code_stale(st.get("node_code_fingerprint") or "",
+                           st.get("node_sdk_version") or "", cur_fp, cur_ver):
+        return {"action": "reused", "port": st["port"], "pid": st.get("pid"),
+                "sdk_version": st.get("node_sdk_version"),
+                "code_fingerprint": st.get("node_code_fingerprint"),
+                "warnings": warnings}
+    rs = node_restart(agent_dir, int(st["port"]), reason=reason)
+    after = node_status(agent_dir, int(st["port"]))
+    still_stale = bool(after.get("running") and node_code_stale(
+        after.get("node_code_fingerprint") or "",
+        after.get("node_sdk_version") or "", cur_fp, cur_ver))
+    ok = bool(rs.get("restarted") and after.get("running") and not still_stale)
+    return {"action": "restarted" if ok else "restart-failed",
+            "port": st["port"], "old_pid": st.get("pid"),
+            "pid": after.get("pid") or rs.get("pid"),
+            "old_sdk_version": st.get("node_sdk_version"),
+            "old_code_fingerprint": st.get("node_code_fingerprint"),
+            "sdk_version": after.get("node_sdk_version"),
+            "code_fingerprint": after.get("node_code_fingerprint"),
+            "serving": bool(after.get("running")),
+            "error": (rs.get("error") or
+                      ("node still reports old code after restart"
+                       if still_stale else "")),
+            "warnings": warnings}
 
 
 def serving_cert_fingerprint(port: int, timeout: float = 3.0) -> str:

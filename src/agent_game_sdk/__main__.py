@@ -784,9 +784,11 @@ def main(argv=None) -> None:
         _changed = _node_reg.needs_node_restart(
             str(prof.get("name") or ""), str(prof.get("role") or ""),
             _old_base, name, role, base_url, cert_status,
-            cert_stale=_cert_stale)
+            cert_stale=_cert_stale,
+            code_stale=bool(_st.get("running") and _st.get("stale_node")))
         if _changed or not _st.get("running"):
-            _why = ("role/name/base-url/cert changed" if _changed
+            _why = ("sdk code updated (stale node)" if _st.get("stale_node")
+                    else "role/name/base-url/cert changed" if _changed
                     else "node not running")
             _rs = _node_reg.node_restart(args.agent_dir or None,
                                          reason=_why)

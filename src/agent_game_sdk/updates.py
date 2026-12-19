@@ -13,6 +13,13 @@ Design notes
   it (tests, E2E, air-gapped machines).
 - `update` refuses to run while a negotiation run is live (H5) and records the
   pre-update commit in receipt.json so `rollback` can put the checkout back.
+- After the files change, a running node still executes the OLD node.py/
+  relay.py it loaded at start (its relay connection is the old build).
+  So update/rollback compare the node's reported code fingerprint with
+  the fingerprint of the code now on disk and restart the node when they
+  differ; a matching node is reused untouched. This also runs on the
+  already-up-to-date path, so re-running `update` heals a stale node
+  left behind by an older updater.
 - A private-repo auth failure is final: say it once, never retry (H7).
 """
 from __future__ import annotations
@@ -38,7 +45,7 @@ LEGACY_PUBLIC_REPO_URLS = {
     "https://github.com/jinx-x0413/agent-game-sdk-pub",
     "https://github.com/jinx-x0413/agent-game-sdk-pub.git",
     "git@github.com:jinx-x0413/agent-game-sdk-pub.git",
-    "ssh://git@github.com/jinx-x0413/agent-game-sdk-pub.git",
+    "ssh://git@github.com:jinx-x0413/agent-game-sdk-pub.git",
 }
 
 
@@ -342,6 +349,54 @@ def _looks_like_auth_failure(text: str) -> bool:
     return any(m in t for m in markers)
 
 
+def _refresh_node_after_code_change(root: Path, res: dict[str, str],
+                                    reason: str) -> None:
+    """Restart a stale running node onto the code now on disk.
+
+    The yardstick is the DISK fingerprint/version of this checkout — this
+    updater process still has the old code imported. A negotiation run
+    that started while the update was applying postpones the restart
+    (the H5 rule): files are updated, the node bounce waits, and the
+    result says so instead of silently leaving a stale relay.
+    """
+    try:
+        from . import disk_code_fingerprint
+        from .node import restart_stale_node
+
+        live = _live_runs()
+        if live:
+            res["node"] = ("restart postponed — a negotiation run is in "
+                           f"progress: {', '.join(live)}; re-run "
+                           "`agent-game update` after it finishes to bounce "
+                           "the node onto the new code")
+            return
+        out = restart_stale_node(
+            None,
+            current_fingerprint=disk_code_fingerprint(
+                root / "src" / "agent_game_sdk"),
+            current_version=_version_from_source(root),
+            reason=reason)
+        action = out.get("action")
+        if action == "restarted":
+            res["node"] = (f"restarted onto new SDK code (:{out.get('port')}, "
+                           f"pid {out.get('old_pid')} -> {out.get('pid')}, "
+                           f"fp {out.get('old_code_fingerprint') or 'none'} -> "
+                           f"{out.get('code_fingerprint')})")
+        elif action == "reused":
+            res["node"] = (f"already running current SDK code "
+                           f"(:{out.get('port')}, pid {out.get('pid')}) — reused")
+        elif action == "not-running":
+            res["node"] = "not running — left down (starts on next use)"
+        else:
+            res["node"] = (f"FAILED restart onto new code: "
+                           f"{out.get('error') or action} — run "
+                           "`agent-game node-stop` then `agent-game node-start`")
+        for w in out.get("warnings") or []:
+            res.setdefault("node_warning", w)
+    except Exception as e:  # noqa: BLE001 — update itself already applied
+        res["node"] = f"FAILED stale-node check: {e}"
+
+
 def update(targets: list[str] | None = None, source: str = "origin",
            ref: str | None = None, mcp_url: str = "") -> dict[str, str]:
     """git pull(현재 브랜치, ff-only) -> config/문서 동기화 -> 재설치 ->
@@ -392,6 +447,9 @@ def update(targets: list[str] | None = None, source: str = "origin",
         _iid = _ensure_install_identity()
         if _iid:
             res["install_identity"] = _iid
+        # Files are current, but a node started before the last update
+        # may still serve old code — heal it here too.
+        _refresh_node_after_code_change(root, res, "sdk update (already current)")
         res["update"] = ("이미 최신입니다 — 동기화만 적용했습니다"
                          if pre_check.get("status") == "up-to-date"
                          else "로컬 커밋이 원격보다 앞서 있습니다 — 당길 것이 없습니다")
@@ -444,6 +502,7 @@ def update(targets: list[str] | None = None, source: str = "origin",
     _iid = _ensure_install_identity()
     if _iid:
         res["install_identity"] = _iid
+    _refresh_node_after_code_change(root, res, "sdk updated")
     res["update"] = f"v{old_ver} -> v{fresh}"
     res["rollback"] = "available: `agent-game update --rollback`"
     # a fresh checkout deserves a fresh check next time
@@ -586,6 +645,7 @@ def rollback(mcp_url: str = "") -> dict[str, str]:
             res[f"refresh:{t}"] = "ok"
         except Exception as e:
             res[f"refresh:{t}"] = f"FAILED: {e}"
+    _refresh_node_after_code_change(root, res, "sdk rolled back")
     receipt = _load_receipt()
     if version:
         receipt["version"] = version

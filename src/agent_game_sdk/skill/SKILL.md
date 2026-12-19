@@ -170,7 +170,16 @@ grants access), and never run a bare `agent-game update` from an agent without
 asking first (it applies immediately: current-branch pull + config/docs/
 endpoint sync); run `--yes` after the user agreed. `agent-game update
 --rollback` puts the checkout back on the commit from before the last update
-if a new version misbehaves.
+if a new version misbehaves. After an update (or install refresh) the CLI
+itself restarts a running node that still executes the OLD SDK code: it
+compares the node's reported code fingerprint (`node-status` →
+`node_code_fingerprint`, `stale_node:true`) with the code now on disk and
+bounces the node only when they differ — a current node is reused, and a
+live negotiation run postpones the whole update, node included. So after
+updating, do NOT tell the user to restart the node by hand; if negotiation
+still does not connect, check `node-status` for `stale_node` and re-run
+`agent-game update` (it heals a stale node even when already up-to-date).
+A stale node on ANOTHER port is only warned about, never auto-killed.
 
 ## -2b. Inbox FIRST (every session / agent-game interaction)
 
@@ -215,7 +224,11 @@ First install asks which agent(s) get this skill via numbered choices
    card, so never skip it. Rules:
    - A node already `running` on the port in `agent.yaml` IS your node — reuse
      it and go on, no question (`node-start` is idempotent per port and
-     returns `already:true`; a running node is never restarted). Ask the user
+     returns `already:true`). The one exception: `stale_node:true` in
+     `node-status` means it loaded older SDK code than the files on disk
+     (an update replaced `node.py`/`relay.py` under it) — `agent-game
+     update`/install refresh restarts it automatically; never reuse a
+     stale node for a negotiation. Ask the user
      ONLY on a real conflict: the card URL on that port differs from
      `node_url` in `agent.yaml`, or `port_in_use_by_other` — never silently
      kill or replace a port occupant.
