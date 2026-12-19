@@ -3,8 +3,8 @@
 이 저장소는 공개 배포용이다. 접근 권한이나 토큰 없이 clone할 수 있다.
 
 ```bash
-git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git
-cd agent-game-sdk-pub
+git clone https://github.com/jinx-x0413/agent-game.git
+cd agent-game
 ./scripts/install.sh --name <닉네임> --role buyer
 ```
 

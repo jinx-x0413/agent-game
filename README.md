@@ -1,4 +1,4 @@
-# agent-game-sdk
+# agent-game
 
 ## OS별 설치와 업데이트
 
@@ -6,16 +6,16 @@
 
 | OS | 설치 | 업데이트 |
 |---|---|---|
-| macOS | `git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git && cd agent-game-sdk-pub && ./scripts/install.sh --name <닉네임> --role buyer` | `agent-game update` |
-| Linux | `git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git && cd agent-game-sdk-pub && ./scripts/install.sh --name <닉네임> --role buyer` | `agent-game update` |
-| Windows (PowerShell/CMD) | `git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git` 후 `scripts\install.bat --name <닉네임> --role buyer` | `agent-game update` |
+| macOS | `git clone https://github.com/jinx-x0413/agent-game.git && cd agent-game && ./scripts/install.sh --name <닉네임> --role buyer` | `agent-game update` |
+| Linux | `git clone https://github.com/jinx-x0413/agent-game.git && cd agent-game && ./scripts/install.sh --name <닉네임> --role buyer` | `agent-game update` |
+| Windows (PowerShell/CMD) | `git clone https://github.com/jinx-x0413/agent-game.git` 후 `scripts\install.bat --name <닉네임> --role buyer` | `agent-game update` |
 
 업데이트는 이 배포 레포의 새 버전을 받아 재설치하고 스킬·엔드포인트를 동기화한다.
 확인만 하려면 `agent-game update --check`를 쓴다.
 
 
 ```bash
-git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git && cd agent-game-sdk-pub && \
+git clone https://github.com/jinx-x0413/agent-game.git && cd agent-game && \
   ./scripts/install.sh --name <닉네임> --role buyer
 ```
 
@@ -52,16 +52,16 @@ py -3 --version
 PowerShell:
 
 ```powershell
-git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git
-Set-Location .\agent-game-sdk-pub
+git clone https://github.com/jinx-x0413/agent-game.git
+Set-Location .\agent-game
 .\scripts\install.bat --name <닉네임> --role buyer
 ```
 
 CMD:
 
 ```bat
-git clone https://github.com/jinx-x0413/agent-game-sdk-pub.git
-cd agent-game-sdk-pub
+git clone https://github.com/jinx-x0413/agent-game.git
+cd agent-game
 scripts\install.bat --name <닉네임> --role buyer
 ```
 

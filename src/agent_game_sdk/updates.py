@@ -33,6 +33,13 @@ CHECK_TIMEOUT = 2.0          # H2: never block a session on the network
 SKIP_ENV = "AGENT_GAME_SKIP_UPDATE_CHECK"
 AUTO_TTL = int(os.getenv("AGENT_GAME_UPDATE_CHECK_TTL_S", "300") or 300)
 WARN_TTL = 10 * 60           # offline 경고는 10분에 한 번만
+PUBLIC_REPO_URL = "https://github.com/jinx-x0413/agent-game.git"
+LEGACY_PUBLIC_REPO_URLS = {
+    "https://github.com/jinx-x0413/agent-game-sdk-pub",
+    "https://github.com/jinx-x0413/agent-game-sdk-pub.git",
+    "git@github.com:jinx-x0413/agent-game-sdk-pub.git",
+    "ssh://git@github.com/jinx-x0413/agent-game-sdk-pub.git",
+}
 
 
 def _load_cache() -> dict:
@@ -98,6 +105,15 @@ def _git(args: list[str], cwd: Path, timeout: float = 60.0) -> tuple[int, str]:
         return r.returncode, (r.stdout + r.stderr).strip()
     except Exception as e:
         return 1, str(e)
+
+
+def _normalize_public_remote(root: Path, source: str = "origin") -> None:
+    """Point clones made before the public repo rename at agent-game."""
+    if source != "origin":
+        return
+    code, url = _git(["remote", "get-url", source], root, timeout=10)
+    if code == 0 and url.strip() in LEGACY_PUBLIC_REPO_URLS:
+        _git(["remote", "set-url", source, PUBLIC_REPO_URL], root, timeout=10)
 
 
 def _repo_root() -> Path | None:
@@ -250,6 +266,7 @@ def check_update(source: str = "origin", ref: str | None = None,
                 return out
             return out
 
+    _normalize_public_remote(root, source)
     _, local = _git(["rev-parse", "--short", "HEAD"], root, timeout=10)
     code, remote = _git(["ls-remote", source, ref], root, timeout=timeout)
     res["local"] = f"v{__version__} ({local})"
