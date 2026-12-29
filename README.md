@@ -233,7 +233,8 @@ proposals referencing the island-issued `session_id`.
 값을 가진다. 공개 레포를 그대로 받으면 `run_mode: run`이라 배포
 엔드포인트(island/MCP)로 연결된다.
 
-로컬 개발 서버에 붙이려면 `config.yaml`의 `run_mode`를 `dev`로 바꾼다.
+로컬 개발 서버에 붙이려면 `island_url`/`mcp_url`은 그대로 두고
+`config.yaml`의 `run_mode`만 `dev`로 바꾼다.
 그러면 island `http://127.0.0.1:8001`, game-mcp
 `http://127.0.0.1:8899/mcp`가 config의 배포 주소와 `agent.yaml`의
 주소보다 우선해 강제 적용된다(dev 주소는 `agent.yaml`에 기록되지

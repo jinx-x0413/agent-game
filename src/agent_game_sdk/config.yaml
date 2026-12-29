@@ -8,6 +8,7 @@
 # dev로 바꾸면 island http://127.0.0.1:8001, game-mcp
 # http://127.0.0.1:8899/mcp 가 아래 주소와 agent.yaml 주소보다 우선해
 # 강제 적용된다(로컬 개발용; agent.yaml에는 기록되지 않는다).
+# 개발 전환은 run_mode만 바꾼다. 아래 island_url/mcp_url은 그대로 둔다.
 # 일회성으로는 RUN_MODE=dev 환경변수로 덮을 수 있다(.env는 읽지 않는다).
 # 우선순위: RUN_MODE 환경변수 > 이 run_mode > run 기본값.
 #
