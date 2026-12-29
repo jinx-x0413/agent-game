@@ -17,7 +17,7 @@ from unittest import mock
 
 import yaml
 
-from agent_game_sdk import endpoints, installer, url_check, updates
+from agent_game_sdk import endpoints, installer, tls, url_check, updates
 from agent_game_sdk import agent as agent_mod
 
 MANUAL_ISLAND = "https://my-island.example:8443"
@@ -227,6 +227,119 @@ class TestAutoPatch(unittest.TestCase):
             out = self._run_autopatch(tmp)
             self.assertEqual(_read(profile)["island_url"], MANUAL_ISLAND)
         self.assertIn("island", out.get("kept", []))
+
+
+class TestRunMode(unittest.TestCase):
+    """run_mode: config.yaml 정본(run 기본) + RUN_MODE 환경변수 일회성 오버라이드.
+
+    dev 에서는 로컬 island/game-mcp 주소가 config 배포 주소와 agent.yaml
+    주소보다 우선해 강제 적용되고, agent.yaml 에는 기록되지 않는다.
+    .env 파일은 읽지 않는다.
+    """
+
+    def _config_env(self, tmp: str, run_mode_value=None, env_run_mode=None):
+        config = Path(tmp) / "config.yaml"
+        data = {"island_url": "https://deployed.example/island",
+                "mcp_url": "https://deployed.example/mcp",
+                "endpoints_version": "test-1"}
+        if run_mode_value is not None:
+            data["run_mode"] = run_mode_value
+        config.write_text(yaml.safe_dump(data), encoding="utf-8")
+        env = {"AGENT_GAME_CONFIG": str(config)}
+        if env_run_mode is not None:
+            env["RUN_MODE"] = env_run_mode
+        return env
+
+    def _patched(self, env: dict):
+        # 바깥 환경의 RUN_MODE/AGENT_GAME_MCP_URL 이 새지 않게 지우고 시작한다.
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("RUN_MODE", "AGENT_GAME_MCP_URL",
+                    "AGENT_GAME_ALLOW_LOCAL_MCP"):
+            if key not in env:
+                os.environ.pop(key, None)
+
+    def test_shipped_configs_default_to_run(self):
+        root = Path(__file__).resolve().parents[1]
+        for rel in ("config.yaml", "src/agent_game_sdk/config.yaml"):
+            path = root / rel
+            if not path.is_file():
+                self.skipTest(f"{rel} 없음(패키징 환경)")
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            self.assertEqual(data.get("run_mode"), "run", rel)
+
+    def test_no_run_mode_in_config_defaults_to_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp))
+            self.assertEqual(endpoints.run_mode(), "run")
+            self.assertEqual(endpoints.official("island"),
+                             "https://deployed.example/island")
+            self.assertEqual(agent_mod.mcp_url({"mcp_url": MANUAL_MCP}),
+                             MANUAL_MCP)
+
+    def test_config_dev_forces_local_over_deployed_and_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._config_env(tmp, run_mode_value="dev")
+            env["AGENT_GAME_MCP_URL"] = "https://stale.example/mcp"
+            self._patched(env)
+            self.assertEqual(endpoints.run_mode(), "dev")
+            self.assertEqual(endpoints.official("island"),
+                             "http://127.0.0.1:8001")
+            self.assertEqual(endpoints.official("mcp"),
+                             "http://127.0.0.1:8899/mcp")
+            self.assertEqual(agent_mod.island_url({"island_url": MANUAL_ISLAND}),
+                             "http://127.0.0.1:8001")
+            self.assertEqual(agent_mod.mcp_url({"mcp_url": MANUAL_MCP}),
+                             "http://127.0.0.1:8899/mcp")
+            self.assertEqual(endpoints.describe()["run_mode"], "dev")
+
+    def test_env_run_mode_overrides_config_both_ways(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, run_mode_value="run",
+                                           env_run_mode="dev"))
+            self.assertEqual(endpoints.run_mode(), "dev")
+            self.assertEqual(endpoints.official("mcp"),
+                             "http://127.0.0.1:8899/mcp")
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, run_mode_value="dev",
+                                           env_run_mode="run"))
+            self.assertEqual(endpoints.run_mode(), "run")
+            self.assertEqual(endpoints.official("mcp"),
+                             "https://deployed.example/mcp")
+
+    def test_invalid_run_mode_fails_clearly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, env_run_mode="staging"))
+            with self.assertRaises(endpoints.EndpointsNotConfigured):
+                endpoints.run_mode()
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, run_mode_value="prod"))
+            with self.assertRaises(endpoints.EndpointsNotConfigured):
+                endpoints.run_mode()
+            with self.assertRaises(endpoints.EndpointsNotConfigured):
+                endpoints.official("mcp")
+
+    def test_dev_sync_profile_does_not_persist_local_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, run_mode_value="dev"))
+            profile = _write_profile(
+                tmp, island_url="https://deployed.example/island",
+                mcp_url="https://deployed.example/mcp")
+            before = profile.read_text(encoding="utf-8")
+            out = endpoints.sync_profile(tmp)
+            self.assertIn("skipped", out["endpoints"])
+            self.assertEqual(profile.read_text(encoding="utf-8"), before)
+
+    def test_dev_allows_plain_http_loopback_mcp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, run_mode_value="dev"))
+            self.assertEqual(tls.require_mcp_url(endpoints.DEV_MCP_URL),
+                             endpoints.DEV_MCP_URL)
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(tmp, run_mode_value="run"))
+            with self.assertRaises(tls.TlsError):
+                tls.require_mcp_url("http://127.0.0.1:8899/mcp")
 
 
 if __name__ == "__main__":

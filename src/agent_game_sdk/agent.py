@@ -50,9 +50,13 @@ def mcp_url(prof: dict | None = None) -> str:
 
     사용자가 agent.yaml 을 직접 고치면 그 주소를 그대로 쓴다(막지 않는다).
     비어 있으면 `endpoints.py` 의 공식 기본값으로 떨어진다.
+    단, run_mode=dev 에서는 로컬 game-mcp 주소가 위 전부보다 우선해
+    강제 적용된다(낡은 배포 주소 방지; endpoints.py 참고).
     """
     from . import endpoints as _endpoints
 
+    if _endpoints.dev_mode():
+        return _endpoints.DEV_MCP_URL
     url = (os.getenv("AGENT_GAME_MCP_URL", "") or "").strip()
     if not url:
         url = str((prof or {}).get("mcp_url") or "").strip()
@@ -66,9 +70,12 @@ def island_url(prof: dict | None = None) -> str:
 
     사용자가 파일에서 고친 주소는 그대로 쓴다. 비어 있을 때만 내장값을 쓴다.
     (ISLAND_URL env 는 의도적으로 쓰지 않는다 — 섞이면 불일치가 생긴다.)
+    단, run_mode=dev 에서는 로컬 island 주소가 강제 적용된다.
     """
     from . import endpoints as _endpoints
 
+    if _endpoints.dev_mode():
+        return _endpoints.DEV_ISLAND_URL
     url = str((prof or {}).get("island_url") or "").strip()
     if not url:
         url = _endpoints.official("island")

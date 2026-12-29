@@ -24,6 +24,18 @@
      찾은 첫 `config.yaml` (체크아웃 설치에서 루트 파일을 찾는다)
   3. 패키지 안에 번들된 `src/agent_game_sdk/config.yaml`
   4. 없으면 위 상수(fallback 기본값)
+
+실행 모드 (`run_mode`)
+  - 정본은 `config.yaml` 의 `run_mode` 다. 기본값 `run`(배포 주소 사용).
+    공개 레포를 그대로 받으면 `run` 이라 배포 엔드포인트로 붙는다.
+  - `dev` 로 바꾸면 island `http://127.0.0.1:8001`, game-mcp
+    `http://127.0.0.1:8899/mcp` 가 config 의 배포 주소와 agent.yaml 의
+    주소보다 우선해 강제 적용된다(낡은 배포 주소로 붙는 사고 방지).
+    dev 주소는 실행 중에만 쓰이고 agent.yaml 에 기록되지 않는다.
+  - 일회성 오버라이드: 환경변수 `RUN_MODE=dev|run` 이 config 보다 우선한다.
+    `.env` 파일은 읽지 않는다(서버 레포 전용 규약).
+  - 우선순위: `RUN_MODE` 환경변수 > config `run_mode` > `run` 기본값.
+    잘못된 값은 조용히 넘어가지 않고 오류로 실패한다.
 """
 from __future__ import annotations
 
@@ -46,6 +58,18 @@ _DEFAULT_ENDPOINTS_VERSION = ENDPOINTS_VERSION
 CONFIG_ENV = "AGENT_GAME_CONFIG"
 CONFIG_FILE_NAME = "config.yaml"
 
+# ── 실행 모드 ─────────────────────────────────────────────────────────────
+# 정본은 config.yaml 의 run_mode(run 기본). RUN_MODE 환경변수는 일회성
+# 오버라이드일 뿐이고, .env 파일은 읽지 않는다.
+RUN_MODE_ENV = "RUN_MODE"
+RUN_MODES = ("run", "dev")
+DEFAULT_RUN_MODE = "run"
+# dev 강제 주소: 로컬 island(:8001) + 로컬 game-mcp(:8899, agent-game-mcp
+# Dockerfile/run.sh 의 MCP_PORT 기본값).
+DEV_ISLAND_URL = "http://127.0.0.1:8001"
+DEV_MCP_URL = "http://127.0.0.1:8899/mcp"
+_DEV_URLS = {"island": DEV_ISLAND_URL, "mcp": DEV_MCP_URL}
+
 TEST_HOOK_ENV = "AGENT_GAME_ALLOW_TEST_ENDPOINTS"
 PLACEHOLDER_MARKERS = (".invalid",)
 
@@ -64,6 +88,16 @@ _CONFIG_KEYS = {
 
 class EndpointsNotConfigured(RuntimeError):
     """공식 주소가 비어 있다(운영자 설정 오류)."""
+
+
+def _validate_run_mode(value: Any, source: str) -> str:
+    """run_mode 값을 검증한다. 잘못된 값은 명확한 오류로 실패한다."""
+    if not isinstance(value, str) or value.strip().lower() not in RUN_MODES:
+        raise EndpointsNotConfigured(
+            f"{source} 값이 잘못됐습니다: {value!r} — "
+            f"'run'(배포 주소) 또는 'dev'(로컬 주소) 중 하나여야 합니다"
+        )
+    return value.strip().lower()
 
 
 def _env_on(name: str) -> bool:
@@ -142,6 +176,8 @@ def _load_config_file(path: Path) -> dict[str, Any]:
         raise EndpointsNotConfigured(
             f"config.yaml 의 endpoints_version 이 문자열이 아닙니다 ({path})"
         )
+    if data.get("run_mode") is not None:
+        _validate_run_mode(data["run_mode"], f"config.yaml 의 run_mode ({path})")
     return data
 
 
@@ -164,12 +200,69 @@ def _config_data() -> dict[str, Any] | None:
     return data
 
 
+_RUN_MODE_CACHE: dict[str, Any] = {"path": None, "mtime": None, "value": None}
+
+
+def _config_run_mode() -> str | None:
+    """config.yaml 의 run_mode (없으면 None).
+
+    주소 키(island_url/mcp_url) 검증과는 분리한다 — agent.yaml 에 주소가
+    이미 있는 사용자는 config 주소 키가 깨져 있어도 모드 판정에서 막히지
+    않는다. run_mode 값 자체가 잘못됐으면 여기서 오류로 실패한다.
+    """
+    path = _find_config_path()
+    if path is None:
+        return None
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = None
+    cached = _RUN_MODE_CACHE
+    if cached["path"] == str(path) and cached["mtime"] == mtime:
+        return cached["value"]
+    import yaml
+
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        raise EndpointsNotConfigured(
+            f"config.yaml 파싱 실패 ({path}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise EndpointsNotConfigured(f"config.yaml 이 매핑이 아닙니다 ({path})")
+    value = data.get("run_mode")
+    result = None if value is None else _validate_run_mode(
+        value, f"config.yaml 의 run_mode ({path})")
+    cached["path"] = str(path)
+    cached["mtime"] = mtime
+    cached["value"] = result
+    return result
+
+
+def run_mode() -> str:
+    """실행 모드: `RUN_MODE` 환경변수 > config `run_mode` > `run`.
+
+    환경변수는 일회성 오버라이드다. `.env` 파일은 읽지 않는다.
+    잘못된 값은 EndpointsNotConfigured 로 실패한다.
+    """
+    env_value = (os.getenv(RUN_MODE_ENV, "") or "").strip()
+    if env_value:
+        return _validate_run_mode(env_value, f"{RUN_MODE_ENV} 환경변수")
+    return _config_run_mode() or DEFAULT_RUN_MODE
+
+
+def dev_mode() -> bool:
+    return run_mode() == "dev"
+
+
 def _effective(kind: str) -> str:
     """kind='island'|'mcp' 의 공식 주소.
 
-    상수가 기본값에서 바뀌었으면(테스트 패치 등) 상수가 이긴다.
-    아니면 config.yaml 값, 없으면 상수(fallback) 순이다.
+    dev 모드에서는 로컬 주소가 config 의 배포 주소보다 우선해 강제
+    적용된다. run 모드에서는 상수가 기본값에서 바뀌었으면(테스트 패치
+    등) 상수가 이기고, 아니면 config.yaml 값, 없으면 상수(fallback) 순이다.
     """
+    if dev_mode():
+        return _DEV_URLS[kind]
     constant = OFFICIAL_ISLAND_URL if kind == "island" else OFFICIAL_MCP_URL
     default = _DEFAULT_ISLAND_URL if kind == "island" else _DEFAULT_MCP_URL
     if constant != default:
@@ -217,6 +310,7 @@ def describe() -> dict[str, Any]:
     island = _effective("island")
     mcp = _effective("mcp")
     return {
+        "run_mode": run_mode(),
         "island_url": island,
         "mcp_url": mcp,
         "endpoints_version": _effective_version(),
@@ -246,10 +340,25 @@ def sync_profile(adir: Path | str | None = None, *, only_official_defaults: bool
     only_official_defaults=True (자동 패치 경로): 파일 주소가 비어 있거나,
     지금 공식 값이거나, 마지막 공식 값(official_*)과 같을 때만 바꾼다.
     False (`--sync-urls`): 사용자가 손으로 넣은 값도 공식 값으로 덮는다.
+
+    dev 모드에서는 아무것도 기록하지 않는다 — dev 로컬 주소는 실행 중에만
+    강제 적용되고 agent.yaml 에 영속되면 run 으로 돌아왔을 때 수동 주소로
+    오인돼 남기 때문이다.
     """
     from .agent import agent_dir as _agent_dir
     from .agent import stale_relay_fields as _stale_relay_fields
 
+    if dev_mode():
+        return {
+            "endpoints": "skipped (run_mode=dev: 로컬 주소는 실행 중에만 적용, "
+                         "agent.yaml 에 기록하지 않음)",
+            "island_url": DEV_ISLAND_URL,
+            "mcp_url": DEV_MCP_URL,
+            "kept": [],
+            "changed": [],
+            "relay_cleared": [],
+            "endpoints_version": _effective_version(),
+        }
     version = _effective_version()
     target = Path(adir) if adir is not None else _agent_dir()
     profile = target / "agent.yaml"
@@ -338,18 +447,25 @@ def sync_profile(adir: Path | str | None = None, *, only_official_defaults: bool
 __all__ = [
     "CONFIG_ENV",
     "CONFIG_FILE_NAME",
+    "DEFAULT_RUN_MODE",
+    "DEV_ISLAND_URL",
+    "DEV_MCP_URL",
     "ENDPOINTS_VERSION",
     "EndpointsNotConfigured",
     "OFFICIAL_ISLAND_URL",
     "OFFICIAL_MCP_URL",
     "PROFILE_KEYS",
+    "RUN_MODES",
+    "RUN_MODE_ENV",
     "TEST_HOOK_ENV",
     "describe",
+    "dev_mode",
     "is_official",
     "is_placeholder",
     "island_url",
     "mcp_url",
     "official",
+    "run_mode",
     "running_tests",
     "sync_profile",
     "test_mode",

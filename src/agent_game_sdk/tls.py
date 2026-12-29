@@ -85,12 +85,29 @@ def origin(url: str) -> str:
     return f"{scheme}://{host}:{port}"
 
 
+def _local_mcp_allowed() -> bool:
+    """Explicit development opt-in for plain-http loopback MCP.
+
+    Either the legacy flag (AGENT_GAME_ALLOW_LOCAL_MCP=1) or run_mode=dev
+    (config.yaml `run_mode`, or a one-off RUN_MODE=dev) counts — dev mode
+    is exactly the switch that forces the local MCP address, so requiring
+    a second flag on top would make it unusable.
+    """
+    if (os.getenv(LOCAL_MCP_ENV, "") or "").strip().lower() in (
+            "1", "true", "yes", "on"):
+        return True
+    from . import endpoints as _endpoints
+
+    return _endpoints.dev_mode()
+
+
 def require_mcp_url(url: str) -> str:
     """The MCP server is REMOTE: https only, no local install/start path.
 
-    Plain http to loopback survives only behind the explicit development flag
-    (AGENT_GAME_ALLOW_LOCAL_MCP=1) and is logged as a warning. There is no
-    automatic local server, no loopback fallback, and no silent downgrade.
+    Plain http to loopback survives only behind an explicit development
+    opt-in (run_mode=dev, or AGENT_GAME_ALLOW_LOCAL_MCP=1) and is logged
+    as a warning. There is no automatic local server, no loopback
+    fallback, and no silent downgrade.
     """
     text = (url or "").strip()
     if not text:
@@ -105,14 +122,14 @@ def require_mcp_url(url: str) -> str:
             raise TlsError(f"MCP 주소에 호스트가 없습니다: {text}")
         return text
     if scheme == "http":
-        dev = (os.getenv(LOCAL_MCP_ENV, "") or "").strip().lower() in ("1", "true", "yes", "on")
+        dev = _local_mcp_allowed()
         if is_loopback_host(host) and dev:
             _warn_local_mcp(text)
             return text
         if is_loopback_host(host):
             raise TlsError(
                 "MCP는 원격 HTTPS 서버입니다. http://127.0.0.1 MCP를 로컬에 띄우는 "
-                "경로는 없으며, 개발용으로만 " + LOCAL_MCP_ENV + "=1 로 허용됩니다. "
+                "경로는 없으며, 개발용으로만 run_mode=dev(config.yaml) 또는 " + LOCAL_MCP_ENV + "=1 로 허용됩니다. "
                 "운영은 --mcp-url https://<호스트>/mcp 를 쓰세요.")
         raise TlsError(
             f"MCP는 https://만 허용합니다 (got http://{host}). "
@@ -130,7 +147,8 @@ def _warn_local_mcp(url: str) -> None:
     _WARNED_LOCAL_MCP = True
     import logging
     logging.getLogger("agent_game_sdk.tls").warning(
-        "로컬 MCP(http) 사용 중 (%s) — %s 개발 플래그입니다. 운영은 원격 https MCP입니다.",
+        "로컬 MCP(http) 사용 중 (%s) — run_mode=dev 또는 %s 개발 모드입니다. "
+        "운영은 원격 https MCP입니다.",
         url, LOCAL_MCP_ENV)
 
 
@@ -418,7 +436,7 @@ def describe(url: str) -> dict:
                 "ca_bundle": ca_bundle() or None, "pin": bool(pin_value()),
                 "loopback": is_loopback_host(host)}
     if scheme == "http" and is_loopback_host(host):
-        dev = (os.getenv(LOCAL_MCP_ENV, "") or "").strip().lower() in ("1", "true", "yes", "on")
+        dev = _local_mcp_allowed()
         return {"url": text, "scheme": "http",
                 "verify": "loopback-dev-flag" if dev else "refused",
                 "ca_bundle": None, "pin": False, "loopback": True}

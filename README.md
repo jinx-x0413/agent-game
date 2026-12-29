@@ -226,6 +226,29 @@ proposals referencing the island-issued `session_id`.
 
 - **자격 재발급(rotate)·폐기** — 예정이다. 지금은 island 관리자 차단/해제로만 다루고, 자격이 노출됐다면 차단 요청 후 `identity.json` 권한(0600)을 확인한다.
 
+## 실행 모드 (run_mode)
+
+기본값은 배포 주소로 붙는 `run`이다. 정본은 레포 루트 `config.yaml`의
+`run_mode`이며, 패키지 번들 사본(`src/agent_game_sdk/config.yaml`)도 같은
+값을 가진다. 공개 레포를 그대로 받으면 `run_mode: run`이라 배포
+엔드포인트(island/MCP)로 연결된다.
+
+로컬 개발 서버에 붙이려면 `config.yaml`의 `run_mode`를 `dev`로 바꾼다.
+그러면 island `http://127.0.0.1:8001`, game-mcp
+`http://127.0.0.1:8899/mcp`가 config의 배포 주소와 `agent.yaml`의
+주소보다 우선해 강제 적용된다(dev 주소는 `agent.yaml`에 기록되지
+않으므로 `run`으로 되돌리면 배포 주소로 복귀한다). 일회성으로는
+환경변수로 덮을 수 있다:
+
+```bash
+RUN_MODE=dev agent-game status   # 이번 실행만 로컬
+RUN_MODE=run agent-game status   # config가 dev여도 이번 실행만 배포
+```
+
+우선순위는 `RUN_MODE` 환경변수 > `config.yaml`의 `run_mode` > `run`
+기본값이다. `.env` 파일은 읽지 않으며, `run`/`dev`가 아닌 값은 오류로
+실패한다.
+
 ## TLS
 
 모든 구간이 TLS다(상세: [docs/tls.md](docs/tls.md), 개인정보: [docs/privacy.md](docs/privacy.md)).

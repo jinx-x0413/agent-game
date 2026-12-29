@@ -899,9 +899,14 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
                 _stale_relay_at_install = ["relay_reregister_pending"]
         except Exception:
             _stale_relay_at_install = []
+        # dev 모드의 로컬 주소는 실행 중에만 강제 적용된다 — agent.yaml 에
+        # 기록하면 run 으로 돌아왔을 때 수동 주소로 오인돼 남는다.
+        _dev = _endpoints.dev_mode()
         if name or role or game or url or island_for_profile:
-            data = apply_profile_fields(adir, name=name, role=role, game=game,
-                                        mcp_url=url, island_url=island_for_profile)
+            data = apply_profile_fields(
+                adir, name=name, role=role, game=game,
+                mcp_url="" if _dev else url,
+                island_url="" if _dev else island_for_profile)
             res["agent"] += (f" [name={data.get('name')}, role={data.get('role')}, "
                              f"game={data.get('game')}]")
         # 마지막으로 배포된 공식 값(official_*)과 endpoints_version 을 기록해 둔다.
