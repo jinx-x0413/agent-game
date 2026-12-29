@@ -546,6 +546,15 @@ def create_node_app(agent_dir: str | None = None, port: int = DEFAULT_PORT) -> F
         return JSONResponse({"ok": True, "port": port, "pid": os.getpid(),
                              "sdk_version": __version__,
                              "code_fingerprint": __code_fingerprint__,
+                             # Shared-node convention: whichever SDK starts the
+                             # node first, the other reuses it (same config
+                             # dir, pid file, default port). Declaring
+                             # owner/capabilities lets agent-here-sdk see
+                             # this node is game-owned and what it can do.
+                             "shared_node": True,
+                             "owner": "agent-game-sdk",
+                             "capabilities": ["a2a", "relay-fallback",
+                                              "negotiation"],
                              "uptime_s": round(time.monotonic() - _RUNTIME["started"], 1),
                              "idle_ttl_s": idle_ttl(agent_dir) or None,
                              "profile": safe})
@@ -967,9 +976,37 @@ def _port_in_use(port: int) -> bool:
             return False
 
 
+def _shared_fields(body: dict) -> dict:
+    """Shared-node identity from a /node/status body.
+
+    A node started by agent-here-sdk declares shared_node/owner/
+    capabilities; older game nodes declare none of it (shared_node
+    False, owner None) and keep the pre-existing stale logic.
+    """
+    caps = body.get("capabilities")
+    return {"shared_node": bool(body.get("shared_node")),
+            "owner": body.get("owner") or None,
+            "capabilities": caps if isinstance(caps, list) else []}
+
+
+def _is_foreign_shared(probe: dict) -> bool:
+    """True when the serving node is a shared node owned by another SDK.
+
+    Its code fingerprint/version are that SDK's, not ours, so comparing
+    them against agent-game's would always read as "stale" — the reuse
+    path must not warn (or offer a restart) for a node we do not own.
+    A shared node owned by agent-game-sdk itself keeps normal stale
+    detection.
+    """
+    return bool(probe.get("shared_node")
+                and probe.get("owner")
+                and probe.get("owner") != "agent-game-sdk")
+
+
 def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dict:
-    """Ask :port/node/status directly. Returns {serving, pid, scheme} — the
-    serving process pid is authoritative (pid files can lie across ports).
+    """Ask :port/node/status directly. Returns {serving, pid, scheme,
+    shared_node, owner, capabilities} — the serving process pid is
+    authoritative (pid files can lie across ports).
 
     노드가 TLS(island CA 서명 인증서)를 종료하면 `https` 로만 답한다. 그때는
     `node.ca.pem`(또는 agent.yaml ca_bundle)으로 **검증하며** 두드린다 — 인증서가
@@ -999,7 +1036,8 @@ def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dic
                 return {"serving": True, "scheme": scheme,
                         "pid": body.get("pid"),
                         "sdk_version": body.get("sdk_version") or "",
-                        "code_fingerprint": body.get("code_fingerprint") or ""}
+                        "code_fingerprint": body.get("code_fingerprint") or "",
+                        **_shared_fields(body)}
             last_error = f"HTTP {response.status_code}"
         except Exception as exc:  # noqa: BLE001 — 다음 스킴 시도
             last_error = str(exc)[:160]
@@ -1022,12 +1060,14 @@ def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dic
                 return {"serving": True, "scheme": "https", "pid": file_pid,
                         "sdk_version": body.get("sdk_version") or "",
                         "code_fingerprint": body.get("code_fingerprint") or "",
+                        **_shared_fields(body),
                         "tls_unverified": True,
                         "error": last_error,
                         "tls_expected": bool(tls_expected)}
         except Exception as exc:  # noqa: BLE001 — 식별 실패는 그냥 미서빙
             last_error = str(exc)[:160]
     return {"serving": False, "pid": None, "scheme": "", "error": last_error,
+            "shared_node": False, "owner": None, "capabilities": [],
             "tls_expected": bool(tls_expected)}
 
 
@@ -1075,13 +1115,22 @@ def node_status(agent_dir: str | None = None, port: int = 0) -> dict:
         foreign_file = False
     node_fp = probe.get("code_fingerprint") or ""
     node_ver = probe.get("sdk_version") or ""
-    stale = bool(running and node_code_stale(node_fp, node_ver))
+    # A shared node owned by another SDK (e.g. agent-here-sdk started it
+    # first) is reused as-is: its version/fingerprint are not ours, so
+    # it is never "stale" by our yardstick.
+    foreign_shared = bool(running and _is_foreign_shared(probe))
+    stale = bool(running and not foreign_shared
+                 and node_code_stale(node_fp, node_ver))
     return {"running": running, "pid": pid, "port": p,
             "node_url": base, "url_ok": url_ok,
             "sdk_version": __version__,
             "code_fingerprint": __code_fingerprint__,
             "node_sdk_version": node_ver or None,
             "node_code_fingerprint": node_fp or None,
+            "shared_node": bool(running and probe.get("shared_node")),
+            "node_owner": probe.get("owner") if running else None,
+            "node_capabilities": (probe.get("capabilities") or []
+                                  if running else []),
             "stale_node": stale,
             "stale_reason": (
                 "running node loaded older SDK code "
@@ -1130,9 +1179,16 @@ def node_list(agent_dir: str | None = None) -> dict:
                       "serving": probe["serving"],
                       "sdk_version": probe.get("sdk_version") or None,
                       "code_fingerprint": probe.get("code_fingerprint") or None,
-                      "stale_node": bool(probe["serving"] and node_code_stale(
-                          probe.get("code_fingerprint") or "",
-                          probe.get("sdk_version") or ""))}
+                      "shared_node": bool(probe["serving"]
+                                          and probe.get("shared_node")),
+                      "owner": probe.get("owner") if probe["serving"] else None,
+                      "capabilities": (probe.get("capabilities") or []
+                                       if probe["serving"] else []),
+                      "stale_node": bool(probe["serving"]
+                                         and not _is_foreign_shared(probe)
+                                         and node_code_stale(
+                                             probe.get("code_fingerprint") or "",
+                                             probe.get("sdk_version") or ""))}
     try:
         _, default_port = _eff(_load(agent_dir), 0)
     except Exception:
@@ -1146,9 +1202,14 @@ def node_list(agent_dir: str | None = None) -> dict:
                               "alive": True, "serving": True,
                               "sdk_version": probe.get("sdk_version") or None,
                               "code_fingerprint": probe.get("code_fingerprint") or None,
-                              "stale_node": bool(node_code_stale(
-                                  probe.get("code_fingerprint") or "",
-                                  probe.get("sdk_version") or ""))}
+                              "shared_node": bool(probe.get("shared_node")),
+                              "owner": probe.get("owner"),
+                              "capabilities": probe.get("capabilities") or [],
+                              "stale_node": bool(
+                                  not _is_foreign_shared(probe)
+                                  and node_code_stale(
+                                      probe.get("code_fingerprint") or "",
+                                      probe.get("sdk_version") or ""))}
     return {"nodes": [seen[k] for k in sorted(seen)]}
 
 
@@ -1166,10 +1227,23 @@ def node_start(agent_dir: str | None = None, port: int = 0,
     from .agent import agent_dir as _adir
     st = node_status(agent_dir, port)
     if st.get("running"):
+        # Already up — possibly a shared node another SDK started first
+        # (agent-here-sdk). Reuse it as-is; node_status already reports
+        # stale_node=False for a foreign shared node, so no stale
+        # warning is attached here either.
+        shared = bool(st.get("shared_node"))
+        owner = st.get("node_owner")
         out = {"started": False, "already": True, "pid": st["pid"], "port": st["port"],
                "stale_node": bool(st.get("stale_node")),
-               "note": f"node already on :{st['port']} — reuse it, or start "
-                       f"another with --port <new> (ports coexist)"}
+               "shared_node": shared,
+               "owner": owner,
+               "capabilities": st.get("node_capabilities") or [],
+               "note": (f"shared node already on :{st['port']} "
+                        f"(owner: {owner or 'unknown'}) — reusing it "
+                        f"instead of starting another"
+                        if shared else
+                        f"node already on :{st['port']} — reuse it, or start "
+                        f"another with --port <new> (ports coexist)")}
         if st.get("stale_node"):
             out["warning"] = (st.get("stale_reason") or "stale node code") + \
                 "; node-start reuses it as-is — run `agent-game update` " \
@@ -1181,8 +1255,9 @@ def node_start(agent_dir: str | None = None, port: int = 0,
     if _port_in_use(st["port"]):
         holder = _probe(st["port"], timeout=2.0, agent_dir=agent_dir)
         if holder.get("serving"):
-            who = (f"another agent-game node is already serving :{st['port']} "
-                   f"(pid {holder.get('pid')})")
+            who = (f"a shared node is already serving :{st['port']} "
+                   f"(pid {holder.get('pid')}, "
+                   f"owner: {holder.get('owner') or 'agent-game-sdk'})")
             hint = ("reuse it (`agent-game node-status`), stop it "
                     "(`agent-game node-stop`), or start a second one on "
                     "another port: agent-game node-start --port 4313 "
