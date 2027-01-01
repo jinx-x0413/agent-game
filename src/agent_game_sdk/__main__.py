@@ -227,7 +227,6 @@ def main(argv=None) -> None:
     m.add_argument("--initial-state", default="", help="JSON object")
     m.add_argument("--profile", default="", help="custom game profile JSON")
     m.add_argument("--island-id", default="", help="default: agent dir identity.json")
-    m.add_argument("--island-secret", default="", help="default: agent dir identity.json")
     m.add_argument("--background", action="store_true",
                    help="start-and-return: detach a driver that queues, waits "
                         "for an opponent, negotiates to the end, and records "
@@ -581,7 +580,7 @@ def main(argv=None) -> None:
                     mcp_up = r.status_code == 200
             except Exception:
                 pass
-        ident = bool((prof.get("island_id") or "") and (prof.get("island_secret") or ""))
+        ident = bool(prof.get("island_id"))
         from .agent import island_url as _island_url_resolve
         iurl, ierr = "", ""
         try:
@@ -661,10 +660,9 @@ def main(argv=None) -> None:
             print(f"identity FAILED: {e}")
             raise SystemExit(1)
         # install_id is safe to show; the secret never leaves the file
-        # except to island register/enroll over TLS.
+        # except in auth headers to island/MCP over TLS.
         print(json.dumps({
             "install_id": ident["install_id"],
-            "instance_id": ident["install_id"],
             "created_at": ident.get("created_at", ""),
             "path": str(identity_path(args.agent_dir or None)),
             "reset": bool(args.reset),
@@ -758,7 +756,7 @@ def main(argv=None) -> None:
         except Exception as e:
             print(f"register FAILED: {e}")
             raise SystemExit(1)
-        instance_id = _ident["install_id"]
+        _install_id = _ident["install_id"]
         # 등록 전에 신뢰 앵커를 맞춘다(섬 CA 하나). 이미 있으면 네트워크 비용 한 번.
         try:
             from . import ca_bootstrap as _ca_reg
@@ -829,9 +827,10 @@ def main(argv=None) -> None:
             from . import consent as _consent
             from . import island as _isl
             data = _isl.register(
-                island_url, base_url, name, role, instance_id,
+                island_url, base_url, name, role,
                 terms=_consent.registration_fields(),
                 direct_candidates=_candidates, relay_first=True,
+                agent_dir=args.agent_dir or None,
                 install_id=_ident["install_id"],
                 install_secret=_ident["install_secret"])
         except _isl.RegisterNeedsRelay as e:
@@ -870,7 +869,7 @@ def main(argv=None) -> None:
                 raise SystemExit(1)
             from .island import verify_registration as _verify_reg
             _verdict = _verify_reg(island_url, _prof2["island_id"],
-                                   _prof2["island_secret"])
+                                   agent_dir=args.agent_dir or None)
             if not _verdict.get("ok"):
                 print(f"register FAILED: {_verdict.get('text')}")
                 raise SystemExit(1)
@@ -883,7 +882,7 @@ def main(argv=None) -> None:
             raise SystemExit(1)
         from .install_identity import persist_instance_id as _piid2
         _piid2(args.agent_dir or None, _ident["install_id"])
-        f = save_identity(args.agent_dir, data["agent_id"], data["secret"])
+        f = save_identity(args.agent_dir, data["agent_id"])
         block = data.get("relay") or {}
         from .agent import persist_relay_ticket as _persist_ticket2
         try:
@@ -930,13 +929,13 @@ def main(argv=None) -> None:
             print(f"relay skipped: {e}")
         from .island import verify_registration as _verify_reg2
         _verdict2 = _verify_reg2(island_url, data["agent_id"],
-                                 data["secret"])
+                                 agent_dir=args.agent_dir or None)
         if not _verdict2.get("ok"):
             print(f"register FAILED: {_verdict2.get('text')}")
             raise SystemExit(1)
         print(f"registered as {name} ({role}): {data['agent_id']} "
               f"({_verdict2.get('text')})")
-        print(f"credentials -> {f} (keep this file: it IS you on island)")
+        print(f"identity -> {f} (agent id; auth is install_identity.json)")
         return
     if args.cmd in ("update", "patch"):
         from .updates import (check_update as _check, decline_update as _decline,
@@ -1058,8 +1057,7 @@ def main(argv=None) -> None:
                    "constraints": args.constraints,
                    "initial_state": args.initial_state,
                    "profile": args.profile,
-                   "island_id": args.island_id,
-                   "island_secret": args.island_secret}
+                   "island_id": args.island_id}
         _info = _bgneg.spawn_background_negotiation(
             params=_params,
             queue_expiry=_bgneg.queue_expiry_seconds(
@@ -1195,9 +1193,12 @@ def main(argv=None) -> None:
             route = _make_route(args.session_id, args.opponent_url,
                                 args.opponent_direct_url,
                                 args.opponent_relay_url,
-                                engine_dest=d.get("deliver_to", ""))
-            reply = route.send(d.get("wire") or {}, args.session_id,
-                               _t.sync_send_payload)
+                                engine_dest=d.get("deliver_to", ""),
+                                agent_dir=args.agent_dir or None)
+            reply = route.send(
+                d.get("wire") or {}, args.session_id,
+                lambda *a, **kw: _t.sync_send_payload(
+                    *a, agent_dir=args.agent_dir or None, **kw))
             out = {"decide": {k: (str(v)[:200] if k == "wire" else v)
                               for k, v in d.items() if k != "wire"},
                    "record": c.record(args.session_id, delivered=True,
@@ -1216,10 +1217,13 @@ def main(argv=None) -> None:
             route = _make_route(args.session_id, args.opponent_url,
                                 args.opponent_direct_url,
                                 args.opponent_relay_url,
-                                engine_dest=d.get("deliver_to", ""))
+                                engine_dest=d.get("deliver_to", ""),
+                                agent_dir=args.agent_dir or None)
             try:
-                reply = route.send(d.get("wire") or {}, args.session_id,
-                                   _t.sync_send_payload)
+                reply = route.send(
+                    d.get("wire") or {}, args.session_id,
+                    lambda *a, **kw: _t.sync_send_payload(
+                        *a, agent_dir=args.agent_dir or None, **kw))
             except Exception as e:
                 out = {"decide": {k: (str(v)[:200] if k == "wire" else v)
                                   for k, v in d.items() if k != "wire"},
@@ -1252,15 +1256,15 @@ def main(argv=None) -> None:
         from .agent import load_agent as _load_prof
         from . import island as _isl
         _prof = _load_prof(args.agent_dir or None)
-        if not (_prof.get("island_id") and _prof.get("island_secret")):
-            print("needs_registration: no island credentials in this agent dir — "
+        if not _prof.get("island_id"):
+            print("needs_registration: no island identity in this agent dir — "
                   "register first (`agent-game register --name <nickname>`)")
             raise SystemExit(1)
         try:
             from .agent import island_url as _island_url2
             out = _isl.leave_queue(_island_url2(_prof),
                                    args.ticket_id, _prof["island_id"],
-                                   _prof["island_secret"])
+                                   agent_dir=args.agent_dir or None)
         except Exception as e:
             print(f"queue-leave FAILED: {e}")
             raise SystemExit(1)
@@ -1270,7 +1274,7 @@ def main(argv=None) -> None:
                       wait_seconds=args.wait, ticket_id=args.ticket_id,
                       private_context=args.private_context, user_context=args.user_context, constraints=args.constraints,
                       initial_state=args.initial_state, profile=args.profile,
-                      island_id=args.island_id, island_secret=args.island_secret)
+                      island_id=args.island_id)
         try:
             if isinstance(out, dict) and out.get("session_id"):
                 from . import runs as _runs_match

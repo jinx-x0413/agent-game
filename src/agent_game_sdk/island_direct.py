@@ -99,7 +99,7 @@ def match_session(request: Request, match_id: str) -> dict:
 
 
 def ledger(request: Request, match_id: str) -> dict:
-    """Island negotiation ledger (auth: party Bearer + X-Agent-Id)."""
+    """Island negotiation ledger (install-identity auth via request)."""
     mid = str(match_id or "").strip()
     if not mid:
         return {"ok": False, "error": "match_id required"}
@@ -199,29 +199,28 @@ def report_deal(request: Request, match_id: str, *, agent_id: str,
     return out
 
 
-def discover_card(remote_agent_url: str, *, timeout: float = 10.0) -> dict:
-    """game_discover replacement: fetch the peer's A2A card directly."""
+def discover_card(remote_agent_url: str, *, timeout: float = 10.0,
+                  agent_dir=None) -> dict:
+    """game_discover replacement: fetch the peer's A2A card.
+
+    Path-authenticated like every peer call: relay entry = install
+    identity, direct LAN = island-CA mTLS (no secret to the peer).
+    """
     base = str(remote_agent_url or "").strip().rstrip("/")
     if base.lower().endswith("/a2a"):
         base = base[: -len("/a2a")].rstrip("/")
     if not base:
         return {"ok": False, "error": "remote_agent_url required"}
-    import httpx
     try:
-        try:
-            from . import http_client as _hc
-            client = _hc.sync_client(base, timeout=timeout,
-                                     connect_timeout=min(10.0, timeout))
-        except Exception:
-            client = httpx.Client(timeout=timeout)
-        try:
-            r = client.get(base + "/.well-known/agent-card.json",
-                           timeout=timeout)
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
+        from .auth_transport import CredentialManager, HttpTransport
+        from .transport import _secure, _target_kind
+
+        base = _secure(base)
+        transport = HttpTransport(CredentialManager(agent_dir))
+        r = transport.request(
+            _target_kind(base), "GET",
+            base + "/.well-known/agent-card.json", timeout=timeout,
+            ca_base_url=base)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"card fetch failed: {exc}"[:300]}
     if r.status_code >= 400:

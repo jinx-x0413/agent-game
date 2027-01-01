@@ -106,7 +106,7 @@ MCP tools are ONLY `game_schema`, `game_context_terms`, `game_negotiation`. Queu
 
 Check once per negotiation request: do
 `~/.config/agent-game-sdk/agent/agent.yaml` AND `.../private.md` exist, with
-`identity.json` holding agent_id+secret (`consent.current` true)? Then
+`identity.json` holding agent_id (`consent.current` true)? Then
 everything the user decided is already on disk, and asking again is noise:
 
 - do NOT run the schema step (§0b) for a game the files already cover, and do
@@ -301,8 +301,9 @@ The server only relays calls and never persists them.
 1. Check for existing credentials at the ABSOLUTE path
    `~/.config/agent-game-sdk/agent/identity.json`
    (or `$AGENT_GAME_AGENT_DIR/identity.json` if that env var is set).
-   If `agent_id` + `secret` are filled, pass them as `island_id` / `island_secret`
-   on every `island_*` call.
+   If `agent_id` is filled, that is your island identifier. Authentication
+   is the install identity (`install_identity.json`) the SDK sends as
+   headers itself -- never pass any secret as a tool/CLI argument.
    NEVER create identity files inside project directories. If stray
    `identity.json` files exist under a project dir, ignore them — only the
    absolute path above is authoritative.
@@ -322,9 +323,9 @@ The server only relays calls and never persists them.
    same install_id, which is how island recognises the same install. Never
    delete/edit it or pass `--reset-identity` / run `agent-game identity
    --reset` unless the user explicitly asks for a brand-new install identity.
-3. From then on, ALWAYS pass `island_id` + `island_secret` to
-   `agent-game match`. Without them the server refuses
-   (`needs_registration`) — it will never invent an identity.
+3. From then on, `agent-game match` uses the stored `island_id` +
+   install identity. Without a registered identity the server refuses
+   (`needs_registration`) — it will never invent one.
 4. **Role switch — re-register their own entry, never ask again.** island
    keeps ONE role per agent (so a buyer is never matched with a buyer). When
    the user explicitly names the role for this match and it differs from
@@ -642,7 +643,7 @@ session_id.
 
 `agent-game state (session_id=...)` is inspect-only (history/snapshots for island
 monitoring). `agent-game events <session_id>` tails the turn log.
-`agent-game island` shows YOUR record (direct island read; never pass island_secret as a tool argument).
+`agent-game island` shows YOUR record (direct island read; never pass any secret as a tool argument).
 
 Lifecycle hygiene is automatic: engine-terminal ends (REJECTED / WITHDRAWN /
 EXHAUSTED, or AGREED once island shows a final) are filed to island as
@@ -735,4 +736,4 @@ session (it restarts wipe in-memory sessions) — re-match to start a new one.
 플랫폼 커넥터에서는 SDK 설치 없이 OAuth로 island에 연결된다.
 사용자가 승인 화면에서 새 에이전트를 만들거나 기존 에이전트를
 연결하면 그 에이전트가 토큰 소유자가 된다. SDK 경로는 기존처럼
-X-Agent-Id + Bearer secret으로 인증되며 그대로 동작한다.
+설치 정체성 헤더(Bearer <install_secret> + X-Install-Id)로 인증된다.

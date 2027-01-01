@@ -10,8 +10,8 @@ Layout of an agent dir (created by `agent-game init`):
   constraints.json hard rules merged over game defaults
   initial_state.json opening terms (keys must match terms_schema)
   profile.json     optional custom game definition (absent by default)
-  identity.json    island agent_id/secret — filled after first duel_match.
-                   This file IS you on island. Back it up.
+  identity.json    island agent_id (identifier only; authentication is
+                   the install identity below).
   install_identity.json
                    stable install identity (install_id/install_secret,
                    0600) — created once at install, never regenerated on
@@ -21,7 +21,7 @@ Layout of an agent dir (created by `agent-game init`):
 
 Nothing here is ever uploaded except what the protocols require:
 private_context/constraints/initial_state go to the engine per call,
-agent_id/secret authenticate island calls. The MCP server keeps no
+the install identity authenticates island/MCP calls. The MCP server keeps no
 authoritative copy (overlays server-side are rebuildable cache).
 """
 from __future__ import annotations
@@ -569,9 +569,10 @@ def persist_relay_ticket(path: str | None, relay: dict | None,
 
     ws_url (outbound socket), relay_base_url (HTTP entry peers start
     on), and — during relay-first registration, before an identity
-    exists — the one-shot enroll id/token the node presents when it
-    opens the wss. That open connection is the reachability path that
-    completes registration; no public address is involved.
+    exists — the one-shot enroll id naming the pending registration
+    (the install identity authenticates the socket; no enroll token).
+    That open connection is the reachability path that completes
+    registration; no public address is involved.
     Returns the normalized fields that were present.
 
     Partial blocks never leave a stale counterpart behind: a ws-only
@@ -642,20 +643,15 @@ def persist_relay_ticket(path: str | None, relay: dict | None,
     # include_enroll=False for a block that arrived WITH a direct
     # identity (register/auto-reregister success): that block is an
     # attach ticket, and persisting its enroll half would make the
-    # node re-enroll on next start and rotate the secret AFTER the
-    # caller already reported success — MCP then 401s on the secret
-    # it read. Enroll is only for RegisterNeedsRelay (no identity yet).
+    # node re-enroll on next start AFTER the caller already reported
+    # success. Enroll is only for RegisterNeedsRelay (no identity yet).
+    # A legacy enroll_token in the block is ignored, never persisted.
     enroll_id = str(block.get("enroll_id") or block.get("enroll")
                     or block.get("ticket_id") or "").strip() \
         if include_enroll else ""
     if enroll_id:
         fields["relay_enroll_id"] = enroll_id
-    enroll_token = (str(block.get("enroll_token")
-                        or block.get("token") or "").strip()
-                    if include_enroll else "")
-    if enroll_token:
-        fields["relay_enroll_token"] = enroll_token
-    if (enroll_id or enroll_token) and not fields.get("relay_ws_url") \
+    if enroll_id and not fields.get("relay_ws_url") \
             and not fields.get("relay_base_url"):
         # Enroll-only ticket: no relay URL handed out, so any persisted
         # pair is from a previous island/tunnel. Clear it; the socket
@@ -688,7 +684,7 @@ def persist_relay_ticket(path: str | None, relay: dict | None,
         ay.write_text(yaml.safe_dump(data, allow_unicode=True,
                                      sort_keys=False), encoding="utf-8")
         try:
-            os.chmod(ay, 0o600)  # may hold the enroll token / API keys
+            os.chmod(ay, 0o600)  # may hold API keys
         except Exception:
             pass
     return fields
@@ -746,7 +742,7 @@ def load_agent(path: str | None = None) -> dict:
         for k in ("name", "game", "role", "mcp_url", "island_url", "user_id",
                   "node_url", "public_base_url", "jev_api_key", "llm_api_key",
                   "relay_ws_url", "relay_base_url", "relay_enroll_id",
-                  "relay_enroll_token", "relay_reregister_pending",
+                  "relay_reregister_pending",
                   "node_tls_hosts", "node_idle_ttl"):
             if data.get(k):
                 out[k] = data[k]
@@ -774,9 +770,10 @@ def load_agent(path: str | None = None) -> dict:
     if ident.exists():
         try:
             data = _strip_comment(json.loads(ident.read_text(encoding="utf-8")))
-            if data.get("agent_id") and data.get("secret"):
+            if data.get("agent_id"):
+                # Identifier only. A legacy `secret` field in the file
+                # is ignored: agent secret is not an auth path.
                 out["island_id"] = data["agent_id"]
-                out["island_secret"] = data["secret"]
         except Exception:
             pass
     return out
@@ -809,16 +806,17 @@ def key_status(path: str | None = None) -> dict:
     }
 
 
-def save_identity(path: str | None, agent_id: str, secret: str) -> Path:
-    """Store island credentials into the user's own identity.json.
+def save_identity(path: str | None, agent_id: str) -> Path:
+    """Store the island agent id into the user's own identity.json.
 
-    Atomic (same-dir temp + replace, 0600): the node process writes
-    this on relay `registered` while the CLI/MCP processes read it —
-    a torn read must never look like "no identity" or a stale secret.
-    `registered_at` is the completion marker: a re-register that
-    island answers with the SAME agent_id+secret (stable install
-    identity) still changes the file, so waiters can tell "new
-    registration landed" from "old identity was already there".
+    Identifier only -- authentication is the install identity, so no
+    agent secret is stored (a legacy secret field is dropped on the
+    next save). Atomic (same-dir temp + replace, 0600): the node
+    process writes this on relay `registered` while CLI/MCP processes
+    read it. `registered_at` is the completion marker: a re-register
+    island answers with the SAME agent_id still changes the file, so
+    waiters can tell "new registration landed" from "old identity was
+    already there".
     """
     import tempfile
     from datetime import datetime, timezone
@@ -826,7 +824,7 @@ def save_identity(path: str | None, agent_id: str, secret: str) -> Path:
     d = agent_dir(path)
     d.mkdir(parents=True, exist_ok=True)
     f = d / "identity.json"
-    payload = {"agent_id": agent_id, "secret": secret,
+    payload = {"agent_id": agent_id,
                "registered_at": datetime.now(timezone.utc).isoformat(
                    timespec="microseconds")}
     fd, tmp = tempfile.mkstemp(dir=str(d), prefix=".identity.",
@@ -854,18 +852,16 @@ def save_identity(path: str | None, agent_id: str, secret: str) -> Path:
 
 
 def identity_snapshot(path: str | None = None) -> dict:
-    """Pre-register identity fingerprint (never the secret itself).
+    """Pre-register identity fingerprint.
 
     Register waiters capture this BEFORE asking island for a fresh
     identity and then wait for it to CHANGE. The old wait broke as
-    soon as ANY island_id/secret existed, so with a stale identity on
-    disk it printed success before the new secret was issued — and
-    MCP then 401'd on the stale secret.
+    soon as ANY island_id existed, so with a stale identity on disk
+    it printed success before the new registration landed.
     """
     import hashlib
 
     prof = load_agent(path)
-    secret = str(prof.get("island_secret") or "")
     f = agent_dir(path) / "identity.json"
     file_hash = ""
     mtime_ns = 0
@@ -875,20 +871,17 @@ def identity_snapshot(path: str | None = None) -> dict:
     except OSError:
         pass
     return {"agent_id": str(prof.get("island_id") or ""),
-            "secret_sha256": (hashlib.sha256(secret.encode()).hexdigest()
-                              if secret else ""),
             "file_sha256": file_hash, "mtime_ns": mtime_ns}
 
 
 def identity_changed(before: dict, path: str | None = None) -> dict | None:
     """Fresh profile iff identity.json changed since `before` AND now
-    holds credentials; else None. Same-secret reissue counts (the
+    holds an agent id; else None. Same-id reissue counts (the
     registered_at marker changes the file hash)."""
     after = identity_snapshot(path)
-    if not (after["agent_id"] and after["secret_sha256"]):
+    if not after["agent_id"]:
         return None
     if (after["agent_id"] == before.get("agent_id")
-            and after["secret_sha256"] == before.get("secret_sha256")
             and after["file_sha256"] == before.get("file_sha256")):
         return None
     return load_agent(path)

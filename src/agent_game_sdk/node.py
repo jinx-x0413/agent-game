@@ -534,8 +534,8 @@ def create_node_app(agent_dir: str | None = None, port: int = DEFAULT_PORT) -> F
     async def node_status_ep():
         prof = _profile(agent_dir)
         safe = {k: v for k, v in prof.items()
-                if k not in ("private_context", "island_secret",
-                             "relay_enroll_token", "jev_api_key",
+                if k not in ("private_context",
+                             "jev_api_key",
                              "llm_api_key")}
         if isinstance(safe.get("island_id"), str) and safe.get("island_id"):
             safe["island"] = "credentials present"
@@ -619,21 +619,20 @@ def auto_reregister(agent_dir: str | None, port: int = 0,
                     island, base_url,
                     str(prof.get("name") or "agent"),
                     str(prof.get("role") or "buyer"),
-                    instance_id=str(ident.get("install_id") or ""),
                     install_id=str(ident.get("install_id") or ""),
                     install_secret=str(ident.get("install_secret") or ""),
                     direct_candidates=candidates,
-                    relay_first=True)
+                    relay_first=True, agent_dir=agent_dir)
             except _isl.RegisterNeedsRelay as e:
                 fields = persist_relay_ticket(agent_dir, e.relay or {})
                 lg.warning("auto re-register: fresh relay enroll ticket "
                            "persisted (%s)", ",".join(sorted(fields)))
                 return bool(fields)
-            save_identity(agent_dir, data["agent_id"], data["secret"])
+            save_identity(agent_dir, data["agent_id"])
             block = data.get("relay") or {}
             if block:
                 # Attach only: persisting an enroll half here would
-                # rotate the secret again on next node start.
+                # re-enroll on next node start.
                 persist_relay_ticket(agent_dir, block,
                                      include_enroll=False)
             else:
@@ -657,8 +656,8 @@ def auto_reregister(agent_dir: str | None, port: int = 0,
             # but log loudly.
             try:
                 verdict = _isl.verify_registration(
-                    island_url(prof), data["agent_id"], data["secret"],
-                    attempts=2)
+                    island_url(prof), data["agent_id"],
+                    attempts=2, agent_dir=agent_dir)
             except Exception as exc:  # noqa: BLE001
                 verdict = {"ok": False, "status": "unverified",
                            "text": str(exc)[:200]}
@@ -684,9 +683,7 @@ async def _heartbeat_loop(agent_dir: str | None, interval: float = 60.0) -> None
     polling island must never count as activity, or idle exit never fires.
     When the idle timer stops the node, this loop dies with it and island
     sees the agent go offline (relay socket closes at the same time)."""
-    import json as _json
     import logging as _logging
-    from .island import login as _login
     _log = _logging.getLogger("agent-game.node")
     while True:
         try:
@@ -694,7 +691,7 @@ async def _heartbeat_loop(agent_dir: str | None, interval: float = 60.0) -> None
                 await asyncio.sleep(interval)
                 continue
             prof = _profile(agent_dir)
-            if prof.get("island_id") and prof.get("island_secret"):
+            if prof.get("island_id"):
                 from .agent import island_url as _island_url
                 try:
                     island = _island_url(prof)
@@ -702,31 +699,36 @@ async def _heartbeat_loop(agent_dir: str | None, interval: float = 60.0) -> None
                     _log.warning("heartbeat skipped: %s", e)
                     await asyncio.sleep(interval)
                     continue
-                # Tunnel https: system CAs only, no island CA bundle,
-                # no CA-refresh retry (island CA is direct-LAN only).
-                from . import http_client as _hc
-                _url = f"{island}/api/v1/agents/{prof['island_id']}/heartbeat"
-                _c = await _hc.async_client(_url, timeout=10.0,
-                                            connect_timeout=5.0)
-                r = await _c.post(
-                    _url, json={},
-                    headers={"Authorization":
-                             f"Bearer {prof['island_secret']}"})
-                if r.status_code in (401, 404):
-                    # Island does not know this agent_id (404) or secret
-                    # rotated (401): stored identity is dead. Re-register
+                # Install-identity auth via island.heartbeat (parent
+                # transport); sync call in a thread.
+                from . import island as _isl_hb
+
+                def _beat():
+                    try:
+                        _isl_hb.heartbeat(island, prof["island_id"],
+                                          timeout=10.0,
+                                          agent_dir=agent_dir)
+                        return 200
+                    except Exception as exc:  # noqa: BLE001
+                        resp = getattr(exc, "response", None)
+                        return int(getattr(resp, "status_code", 0) or 0)
+
+                status = await asyncio.to_thread(_beat)
+                if status in (401, 404):
+                    # Island does not know this agent/install pair:
+                    # stored identity is dead. Re-register
                     # automatically instead of warning every 20s forever
                     # while MCP calls fail island_rejected.
                     _log.warning("heartbeat rejected (%s) for %s — "
                                  "auto re-registering",
-                                 r.status_code, prof.get("island_id"))
+                                 status, prof.get("island_id"))
                     await asyncio.to_thread(
                         auto_reregister, agent_dir, 0,
-                        f"heartbeat {r.status_code}")
-                elif r.status_code >= 400:
+                        f"heartbeat {status}")
+                elif status >= 400:
                     _log.warning("heartbeat rejected (%s) for %s — island may show "
-                                 "this agent stale/offline; re-register if credentials rotated",
-                                 r.status_code, prof.get("island_id"))
+                                 "this agent stale/offline",
+                                 status, prof.get("island_id"))
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -954,6 +956,9 @@ def touch_remote(port: int, timeout: float = 3.0, agent_dir: str | None = None) 
         kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
         if scheme == "https":
             kwargs["verify"] = ca
+            pair = _client_cert_pair(agent_dir)
+            if pair:
+                kwargs["cert"] = pair  # mTLS: node requires a client cert
         try:
             r = httpx.get(f"{scheme}://127.0.0.1:{port}/node/touch", **kwargs)
             if r.status_code == 200:
@@ -1028,6 +1033,9 @@ def _probe(port: int, timeout: float = 5.0, agent_dir: str | None = None) -> dic
         kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
         if scheme == "https":
             kwargs["verify"] = ca
+            pair = _client_cert_pair(agent_dir)
+            if pair:
+                kwargs["cert"] = pair  # mTLS: node requires a client cert
         try:
             response = _httpx.get(url, **kwargs)
             if response.status_code == 200:
@@ -1611,6 +1619,13 @@ def node_tls(agent_dir: str | None = None) -> tuple[str, str] | None:
     return cert, key
 
 
+def _client_cert_pair(agent_dir: str | None = None) -> tuple[str, str] | None:
+    """Our node cert pair for mTLS client presentation (local probes)."""
+    from .auth_transport import CredentialManager
+
+    return CredentialManager(agent_dir).node_cert_pair()
+
+
 def prepare_node_tls(agent_dir: str | None = None, port: int = 0) -> dict:
     """노드 기동 전 TLS 준비: 인증서가 있으면 재사용, 조건이 어긋나면 island 서명.
 
@@ -1652,11 +1667,11 @@ def _relay_dispatch(app):
         import httpx as _httpx
         # Sender credentials never enter this node: island forwards
         # the caller's headers verbatim, and no node endpoint reads
-        # Authorization/X-Agent-Id — dropping them keeps a peer's
-        # secret out of this process/logs entirely.
+        # auth headers — dropping them keeps a peer's install secret
+        # out of this process/logs entirely.
         drop = {"host", "content-length", "connection",
                 "transfer-encoding", "authorization", "x-agent-id",
-                "cookie"}
+                "x-install-id", "x-install-secret", "cookie"}
         clean = {k: v for k, v in (headers or {}).items() if str(k).lower() not in drop}
         url = path + (f"?{query}" if query else "")
         # raise_app_exceptions=False: an unhandled node error must
@@ -1679,9 +1694,9 @@ def _relay_frame_bookkeeping(agent_dir: str | None, frame: dict) -> None:
     """Persist what island tells us over the relay socket.
 
     `registered` completes relay-first registration: it may carry the
-    fresh agent_id/secret (saved to identity.json) and the relay HTTP
-    entry. `hello` may carry relay_url. The one-shot enroll ticket is
-    cleared once an identity exists.
+    fresh agent_id (saved to identity.json) and the relay HTTP entry.
+    `hello` may carry relay_url. The one-shot enroll id is cleared
+    once an identity exists.
     """
     from .agent import (clear_relay_enroll, persist_relay_ticket,
                         save_identity)
@@ -1695,8 +1710,7 @@ def _relay_frame_bookkeeping(agent_dir: str | None, frame: dict) -> None:
     if block:
         try:
             # A frame block is attach info; its enroll half (if any)
-            # must not be re-persisted or the node re-enrolls and
-            # rotates the secret it just received.
+            # must not be re-persisted or the node re-enrolls.
             persist_relay_ticket(agent_dir, block, include_enroll=False)
         except Exception:
             pass
@@ -1712,37 +1726,30 @@ def _relay_frame_bookkeeping(agent_dir: str | None, frame: dict) -> None:
         except Exception:
             pass
     agent_id = str(frame.get("agent_id") or block.get("agent_id") or "")
-    secret = str(frame.get("secret") or block.get("secret") or "")
-    if agent_id and secret:
-        save_identity(agent_dir, agent_id, secret)
+    if agent_id:
+        save_identity(agent_dir, agent_id)
     if str(frame.get("type") or "") == "registered" and \
             frame.get("ok", True):
-        # Enrollment complete: the one-shot ticket is spent whether
-        # or not the frame carried a fresh secret (same-secret
-        # reissue keeps the stored identity). Leaving it would
-        # re-enroll forever.
+        # Enrollment complete: the one-shot enroll id is spent.
+        # Leaving it would re-enroll forever.
         clear_relay_enroll(agent_dir)
 
 
 def relay_credentials(prof: dict) -> dict:
-    """Which credential the relay socket presents.
+    """Which identifiers the relay socket presents.
 
-    An enroll ticket TAKES PRECEDENCE over any stored identity until
-    enrollment completes. The old code did the opposite
-    (enroll_id="" if has_identity), so re-registering with a stale
-    identity on disk ignored the fresh ticket, connected with the
-    dead secret, never enrolled/rotated — and MCP 401'd while
-    register had printed success. In enroll mode the stale
-    agent_id/secret are not presented at all.
+    Authentication is always the install identity (headers, parent
+    transport). An enroll id TAKES PRECEDENCE over any stored agent
+    identity until enrollment completes: re-registering with a stale
+    identity on disk must present the fresh enroll id, not the dead
+    agent_id, or island never completes the new registration. In
+    enroll mode the stale agent_id is not presented at all.
     """
     enroll_id = str(prof.get("relay_enroll_id") or "")
-    enroll_token = str(prof.get("relay_enroll_token") or "")
-    if enroll_id or enroll_token:
-        return {"agent_id": "", "secret": "",
-                "enroll_id": enroll_id, "enroll_token": enroll_token}
+    if enroll_id:
+        return {"agent_id": "", "enroll_id": enroll_id}
     return {"agent_id": str(prof.get("island_id") or ""),
-            "secret": str(prof.get("island_secret") or ""),
-            "enroll_id": "", "enroll_token": ""}
+            "enroll_id": ""}
 
 
 def relay_watch_state(prof: dict) -> tuple:
@@ -1773,10 +1780,11 @@ async def relay_loop(agent_dir: str | None, port: int, app,
     """Keep the outbound relay open (wss, backoff 1s->30s).
 
     This connection is the default reachability path: it is opened
-    with the stored identity, or — during relay-first registration,
-    before any identity exists — with the one-shot enroll ticket, in
-    which case opening it is what completes registration. It stays
-    open for the node's life regardless of direct-path upgrades.
+    with the install identity naming the stored agent, or — during
+    relay-first registration, before any identity exists — naming the
+    one-shot enroll id, in which case opening it is what completes
+    registration. It stays open for the node's life regardless of
+    direct-path upgrades.
     """
     import logging as _logging
     from . import relay as _relay
@@ -1792,14 +1800,12 @@ async def relay_loop(agent_dir: str | None, port: int, app,
     while True:
         prof = _profile(agent_dir)
         creds = relay_credentials(prof)
-        has_identity = bool(prof.get("island_id")
-                            and prof.get("island_secret"))
-        if not has_identity and not (creds["enroll_id"]
-                                     or creds["enroll_token"]):
-            # A persisted relay_ws_url alone is not a credential —
-            # dialing it (possibly a stale tunnel host) with no
-            # identity/ticket only earns a terminal refusal.
-            lg.info("relay idle: no island identity or enroll ticket yet "
+        has_identity = bool(prof.get("island_id"))
+        if not has_identity and not creds["enroll_id"]:
+            # A persisted relay_ws_url alone names no agent — dialing
+            # it (possibly a stale tunnel host) with no identity/enroll
+            # only earns a terminal refusal.
+            lg.info("relay idle: no island identity or enroll yet "
                     "(register first)")
             await asyncio.sleep(5)
             continue
@@ -1819,21 +1825,21 @@ async def relay_loop(agent_dir: str | None, port: int, app,
             _install = ensure_install_identity(agent_dir)
         except Exception as exc:
             lg.warning("install identity unavailable: %s", exc)
-        if creds["enroll_id"] or creds["enroll_token"]:
-            lg.info("relay enrolling with fresh ticket "
+        if creds["enroll_id"]:
+            lg.info("relay enrolling with fresh enroll id "
                     "(takes precedence over stored identity)")
         link = _relay.RelayLink(
             ws_url,
-            agent_id=creds["agent_id"], secret=creds["secret"],
+            agent_id=creds["agent_id"],
             dispatch=_relay_dispatch(app),
             enroll_id=creds["enroll_id"],
-            enroll_token=creds["enroll_token"],
             on_registered=lambda frame: _relay_frame_bookkeeping(
                 agent_dir, frame),
             on_hello=lambda frame: _relay_frame_bookkeeping(
                 agent_dir, frame),
             install_id=str(_install.get("install_id") or ""),
-            install_secret=str(_install.get("install_secret") or ""))
+            install_secret=str(_install.get("install_secret") or ""),
+            agent_dir=agent_dir)
         if state is not None:
             state["link"] = link
         # Run the link while watching the profile: a ticket/identity
@@ -1949,6 +1955,24 @@ def serve(agent_dir: str | None = None, port: int = DEFAULT_PORT) -> None:
     app = create_node_app(agent_dir, port)
     tls_files = node_tls(agent_dir)
     host = bind_host(bool(tls_files))
+    # mTLS mutual verification on the direct path: a LAN-facing node
+    # requires a client certificate signed by the island CA. Without
+    # the CA bundle we cannot verify peers, so a non-loopback bind is
+    # refused (relay remains the reachability path) instead of serving
+    # one-way TLS to the LAN.
+    import ssl as _ssl
+
+    from . import node_tls as _nt_mtls
+    from . import tls as _tls_mtls
+
+    mtls_ca = ""
+    if tls_files:
+        mtls_ca = _nt_mtls.probe_ca_path(agent_dir) or _tls_mtls.ca_bundle()
+    if tls_files and not mtls_ca and host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(
+            "node는 island CA 번들 없이 공인/랜 인터페이스에 바인딩하지 않습니다 "
+            "(직접 A2A는 island CA mTLS 상호 검증 필수). CA를 받거나 "
+            "NODE_BIND=127.0.0.1로 로컬만 쓰세요. 바깥 도달은 릴레이(wss)가 맡습니다.")
     if not tls_files and host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit(
             "node는 TLS 인증서 없이 공인/랜 인터페이스에 바인딩하지 않습니다 "
@@ -1983,7 +2007,10 @@ def serve(agent_dir: str | None = None, port: int = DEFAULT_PORT) -> None:
     try:
         uvicorn.run(app, host=host, port=port,
                     ssl_certfile=tls_files[0] if tls_files else None,
-                    ssl_keyfile=tls_files[1] if tls_files else None)
+                    ssl_keyfile=tls_files[1] if tls_files else None,
+                    ssl_ca_certs=mtls_ca or None,
+                    ssl_cert_reqs=(_ssl.CERT_REQUIRED if mtls_ca
+                                   else _ssl.CERT_NONE))
     except OSError as e:
         if "permission denied" in str(e).lower() or getattr(e, "errno", None) == 13:
             raise SystemExit(

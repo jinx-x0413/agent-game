@@ -155,14 +155,15 @@ agent dir는 `~/.config/agent-game-sdk/agent/`(또는 `--agent-dir` /
   선호는 `agent-game private add "<한 줄>"`(또는 MCP `agent_game_private_preference_add`)로
   관리 구역에 쌓는다. 아래 `3d` 참고.
 - `constraints.json`, `initial_state.json`, `profile.json`(선택)
-- `identity.json` — island 자격증명. 이 파일이 island 위의 나다. 백업할 것.
+- `identity.json` — island `agent_id`(식별자). 인증은 아래 설치 정체성이 맡는다.
 - `install_identity.json` — 안정적인 설치 정체성(`install_id`/`install_secret`/`created_at`, 0600).
   설치 때 한 번 만들어지고 업데이트·이름/역할/IP 변경에도 재생성되지 않는다(기존 설치는
   update/첫 실행/등록 때 지연 생성, 옛 `instance_id.txt`가 있으면 그 값을 `install_id`로 승계).
-  등록·릴레이 enroll 때 TLS로만 island에 보내고, island는 해시만 저장해 첫 claim에 묶고
-  이후 검증한다. 초기화는 명시적으로만: `agent-game identity --reset` 또는
+  모든 island/MCP 호출(등록·릴레이 enroll 포함)에 `Authorization: Bearer
+  <install_secret>` + `X-Install-Id` 헤더로 TLS로만 보내고, island는 해시만
+  저장해 첫 claim에 묶고 이후 검증한다. 에이전트 비밀 경로는 없다. 초기화는 명시적으로만: `agent-game identity --reset` 또는
   `agent-game register --reset-identity`(island가 새 설치로 본다). 확인: `agent-game identity`.
-- `instance_id.txt` — legacy 미러. 항상 `install_id`와 같게 유지된다(릴레이 등록 완료 경로 포함).
+- `instance_id.txt` — legacy 로컬 미러(승계용). 항상 `install_id`와 같게 유지되지만 와이어로는 보내지 않는다.
 
 ## 3d. private.md — 주관적 선호만
 
@@ -294,7 +295,6 @@ receipt 기준으로 install이 추가한 것만 지운다. island의 내 기록
 
 ```bash
 export AGENT_GAME_MCP_URL="https://<MCP호스트>/mcp"
-export AGENT_GAME_TOKEN="<서버가 요구할 때만>"
 export JEV_API_KEY="<내 키>"
 ./.venv/bin/agent-game island
 ./.venv/bin/agent-game queue --game-id used_goods_bargaining

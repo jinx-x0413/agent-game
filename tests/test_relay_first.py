@@ -1,6 +1,7 @@
-"""Relay-first A2A: session starts on relay, direct is a probed upgrade,
-direct failure falls back to relay with the same message_id, and
-registration/card addressing never requires a public address."""
+"""PeerChannel A2A: same-network direct (island-CA mTLS probe) first,
+direct failure falls back to relay with the same message_id, other
+networks use relay, and registration/card addressing never requires
+a public address."""
 import asyncio
 import json
 import sys
@@ -62,15 +63,17 @@ class TestPeerAddresses(unittest.TestCase):
         # Public-FQDN interface is dropped: direct is LAN-only.
         self.assertEqual(addrs["direct_candidates"], [DIRECT])
 
-    def test_choose_is_relay_first_and_never_probes(self):
+    def test_choose_prefers_lan_direct_and_never_probes(self):
         def explode(url, timeout):
             raise AssertionError("choose() must not probe inline")
 
         decision = routes.choose(DIRECT, RELAY, probe=explode)
-        self.assertEqual(decision["path"], "relay")
-        self.assertEqual(decision["base_url"], RELAY)
+        self.assertEqual(decision["path"], "direct")
+        self.assertEqual(decision["base_url"], DIRECT)
         self.assertEqual(decision["direct_candidates"], [DIRECT])
         self.assertFalse(decision["probed"])
+        # No LAN candidate -> relay (different network).
+        self.assertEqual(routes.choose("", RELAY)["path"], "relay")
 
     def test_probe_timeout_clamped_to_cheap_budget(self):
         self.assertEqual(routes.clamp_probe_timeout(10), 0.8)
@@ -79,27 +82,16 @@ class TestPeerAddresses(unittest.TestCase):
 
 
 class TestRelayFirstRoute(unittest.TestCase):
-    def test_starts_on_relay_upgrades_after_background_probe(self):
-        gate = threading.Event()
-
-        def slow_probe(url, timeout):
-            gate.wait(2)
-            return True, "card ok"
-
-        route = routes.RelayFirstRoute(RELAY, [DIRECT], probe=slow_probe)
+    def test_direct_first_after_successful_mtls_probe(self):
+        route = routes.RelayFirstRoute(RELAY, [DIRECT], probe=ok_probe)
         sent = []
 
         def send_fn(url, payload, context_id, timeout=0, message_id=None):
             sent.append(url)
             return {"ok": True}
 
-        # First message goes over relay without waiting for the probe.
         route.send({"n": 1}, "ctx", send_fn)
-        self.assertEqual(sent, [RELAY])
-        gate.set()
-        self.assertEqual(route.wait_probe(2), "ok")
-        route.send({"n": 2}, "ctx", send_fn)
-        self.assertEqual(sent, [RELAY, DIRECT])  # upgraded, same session
+        self.assertEqual(sent, [DIRECT])
         self.assertEqual(route.current_path, "direct")
         self.assertEqual(route.relay_base_url, RELAY)  # fallback kept
 
@@ -134,30 +126,14 @@ class TestRelayFirstRoute(unittest.TestCase):
         route.send({"offer": 2}, "ctx", send_fn)
         self.assertEqual([c[0] for c in calls], [RELAY])
 
-    def test_relay_failure_before_probe_then_direct_next_send(self):
-        # Relay is the only known path until the probe lands: a relay
-        # failure surfaces (runner rolls back + retries), and once the
-        # probe succeeds the same session continues via direct.
-        gate = threading.Event()
-
-        def slow_probe(url, timeout):
-            gate.wait(2)
-            return True, "card ok"
-
-        route = routes.RelayFirstRoute(RELAY, [DIRECT], probe=slow_probe)
-        route.start_probe()
+    def test_relay_failure_without_direct_surfaces(self):
+        route = routes.RelayFirstRoute(RELAY, [DIRECT], probe=bad_probe)
 
         def send_fn(url, payload, context_id, timeout=0, message_id=None):
-            if url == RELAY:
-                raise ConnectionError("relay hiccup")
-            return {"ok": True, "via": url}
+            raise ConnectionError("relay hiccup")
 
         with self.assertRaises(RuntimeError):
             route.send({}, "ctx", send_fn)
-        gate.set()
-        route.wait_probe(2)
-        reply = route.send({}, "ctx", send_fn)
-        self.assertEqual(reply["via"], DIRECT)
 
     def test_direct_only_legacy_and_no_path(self):
         route = routes.RelayFirstRoute("", [DIRECT], probe=bad_probe)
@@ -256,10 +232,14 @@ class TestRegisterPayload(unittest.TestCase):
         captured = {}
 
         class FakeClient:
-            def post(self, url, json=None, **kw):
+            def request(self, method, url, json=None, headers=None, **kw):
                 captured["url"] = url
                 captured["json"] = json
+                captured["headers"] = headers or {}
                 return response
+
+            def close(self):
+                pass
 
         with mock.patch.object(island_mod._hc, "sync_client",
                                return_value=FakeClient()):
@@ -340,9 +320,9 @@ class TestRelaySocket(unittest.TestCase):
 
         with mock.patch.object(relay_mod, "_connect_factory", fake_factory):
             relay_mod.RelayLink("wss://island.example/island/relay/ws",
-                                enroll_id="e1", enroll_token="t1")
+                                enroll_id="e1")
         self.assertEqual(captured["enroll_id"], "e1")
-        self.assertEqual(captured["enroll_token"], "t1")
+        self.assertNotIn("enroll_token", captured)
 
 
 class TestDedupAndRoutingWiring(unittest.TestCase):
@@ -368,7 +348,7 @@ class TestDedupAndRoutingWiring(unittest.TestCase):
                 "opponent_direct_base_url": DIRECT}):
             route = runner.make_route(
                 "sess", engine_dest="http://127.0.0.1:9999")
-            self.assertEqual(route.current_path, "relay")
+            self.assertEqual(route.relay_base_url, RELAY)
             self.assertIn("http://127.0.0.1:9999",
                           route.direct_candidates)
 
@@ -431,7 +411,7 @@ class TestRelayTerminalRecovery(unittest.TestCase):
         prof = {"name": "pol", "role": "seller",
                 "island_url": "https://island.example/island",
                 "node_url": "https://192.168.0.10:413",
-                "island_id": "agent_dead", "island_secret": "old"}
+                "island_id": "agent_dead"}
         ticket = {"ws_url": "wss://island.example/island/relay/ws",
                   "enroll_id": "enr_new", "enroll_token": "tok"}
         with mock.patch.object(node_mod, "_profile", return_value=prof), \
@@ -463,7 +443,7 @@ def _stale_prof():
     relay pair persisted at the old registration still on ngrok."""
     return {
         "name": "n", "role": "buyer", "dir": "/nonexistent",
-        "island_id": "agent-1", "island_secret": "s",
+        "island_id": "agent-1",
         "island_url": CLOUDFLARE + "/island",
         "node_url": "http://127.0.0.1:413",
         "relay_ws_url": "wss://old-tunnel.ngrok-free.app/island/relay/ws",
@@ -567,7 +547,7 @@ class TestStaleRelay(unittest.TestCase):
             f"relay_base_url: {NGROK}/island/relay/agent-old\n"
             "relay_reregister_pending: true\n", encoding="utf-8")
         if identity:
-            agent_mod.save_identity(str(adir), "agent-1", "secret")
+            agent_mod.save_identity(str(adir), "agent-1")
         return adir
 
     def test_persist_ws_only_derives_base_and_clears_marker(self):
@@ -594,6 +574,7 @@ class TestStaleRelay(unittest.TestCase):
             self.assertIn("trycloudflare", prof["relay_ws_url"])
             self.assertNotIn("relay_base_url", prof)  # not left stale
             self.assertEqual(prof["relay_enroll_id"], "e1")
+            self.assertNotIn("relay_enroll_token", prof)
 
     def test_persist_base_only_derives_ws(self):
         # Base-only block: register used to KeyError on block["ws_url"].
@@ -657,7 +638,7 @@ class TestStaleRelay(unittest.TestCase):
                 "island_url": CLOUDFLARE + "/island",
                 "node_url": "http://127.0.0.1:413",
                 "public_base_url": "https://abc.ngrok-free.app",
-                "island_id": "agent_dead", "island_secret": "old"}
+                "island_id": "agent_dead"}
         ticket = {"ws_url": "wss://new-tunnel.trycloudflare.com"
                             "/island/relay/ws",
                   "enroll_id": "enr_new", "enroll_token": "tok"}
@@ -689,7 +670,7 @@ class TestStaleRelay(unittest.TestCase):
         prof = {"name": "pol", "role": "seller",
                 "island_url": CLOUDFLARE + "/island",
                 "node_url": "https://192.168.0.10:413",
-                "island_id": "agent_old", "island_secret": "old"}
+                "island_id": "agent_old"}
         with mock.patch.object(node_mod, "_profile", return_value=prof), \
                 mock.patch("agent_game_sdk.island.register",
                            return_value={"agent_id": "agent_new",

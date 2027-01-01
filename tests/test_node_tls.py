@@ -128,7 +128,8 @@ def _sign_csr(csr_pem: str, ca_cert, ca_key, *, days: int = 825):
             digital_signature=True, content_commitment=False, key_encipherment=True,
             data_encipherment=False, key_agreement=False, key_cert_sign=False,
             crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH,
+                                              ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
         .add_extension(x509.SubjectAlternativeName(names), critical=False)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(csr.public_key()), critical=False)
         .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
@@ -153,9 +154,9 @@ def _write(path: Path, text: str, mode: int | None = None) -> Path:
 class FakeIsland:
     """`/ca.pem` · `/api/v1/ca/sign` · `/api/v1/agents/register` 만 있는 최소 island."""
 
-    def __init__(self, *, token: str = "", sign_error: tuple[int, str] | None = None):
+    def __init__(self, *, sign_error: tuple[int, str] | None = None):
         self.ca_cert, self.ca_key = _make_ca()
-        self.token = token
+        self.sign_headers: list[dict] = []
         self.sign_error = sign_error
         self.signed: list[str] = []
         self.registrations: list[dict] = []
@@ -180,11 +181,13 @@ class FakeIsland:
 
         @app.post("/api/v1/ca/sign")
         async def sign(request: Request):
-            if self.token:
-                given = request.headers.get("x-ca-token") or ""
-                if given != self.token:
-                    return JSONResponse({"ok": False, "code": "invalid_ca_token",
-                                         "detail": "token"}, status_code=401)
+            self.sign_headers.append(dict(request.headers))
+            if not (request.headers.get("x-install-id")
+                    and (request.headers.get("authorization") or "")
+                    .startswith("Bearer ")):
+                return JSONResponse({"ok": False, "code": "unauthorized",
+                                     "detail": "install identity required"},
+                                    status_code=401)
             if self.sign_error is not None:
                 status, code = self.sign_error
                 return JSONResponse({"ok": False, "code": code,
@@ -299,10 +302,9 @@ class _Base(unittest.TestCase):
             "AGENT_GAME_AGENT_DIR": str(self.agent_dir),
             "AGENT_GAME_CA_BUNDLE": "",
             "AGENT_GAME_ALLOW_TEST_ENDPOINTS": "1",
-            "AGENT_GAME_CA_SIGN_TOKEN": "",
         }, clear=False)
         self.env.start()
-        for name in ("AGENT_GAME_CA_BUNDLE", "AGENT_GAME_CA_SIGN_TOKEN", "NODE_PORT"):
+        for name in ("AGENT_GAME_CA_BUNDLE", "NODE_PORT"):
             os.environ.pop(name, None)
         from agent_game_sdk import http_client
 
@@ -466,19 +468,19 @@ class TestIssue(_Base):
             tzinfo=timezone.utc)
         self.assertGreater(not_after, datetime.now(timezone.utc) + timedelta(days=30))
 
-    def test_ca_sign_token_is_sent_when_configured(self):
-        island = self.island(token="tok-123")
+    def test_ca_sign_carries_install_identity(self):
+        island = self.island()
         self.make_agent(island.url)
         self.trust_island(island)
-
-        # 토큰이 없으면 island 가 401 로 거절하고, 파일을 만들지 않는다
-        result = node_tls.ensure_node_cert(self.agent_dir)
-        self.assertEqual(result["status"], "failed", result)
-        self.assertIn("invalid_ca_token", result["reason"])
-        self.assertFalse(node_tls.cert_path(self.agent_dir).exists())
-
-        os.environ["AGENT_GAME_CA_SIGN_TOKEN"] = "tok-123"
-        self.assertEqual(node_tls.ensure_node_cert(self.agent_dir)["status"], "issued")
+        self.assertEqual(node_tls.ensure_node_cert(self.agent_dir)["status"],
+                         "issued")
+        from agent_game_sdk.install_identity import load_install_identity
+        ident = load_install_identity(self.agent_dir)
+        headers = island.sign_headers[-1]
+        self.assertEqual(headers["x-install-id"], ident["install_id"])
+        self.assertEqual(headers["authorization"],
+                         "Bearer " + ident["install_secret"])
+        self.assertNotIn("x-ca-token", headers)
 
 
 # ---------------------------------------------------------------- 거부/생략

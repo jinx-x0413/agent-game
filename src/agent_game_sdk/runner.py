@@ -129,18 +129,18 @@ def resolve_dest(engine_dest: Any, opponent_url: str = "") -> str:
 def make_route(session_id: str = "", opponent_url: str = "",
                opponent_direct_url: str = "",
                opponent_relay_url: str = "", engine_dest: Any = "",
-               emit: Callable[[str], None] | None = None):
-    """Relay-first route for a session (see routes.RelayFirstRoute).
+               emit: Callable[[str], None] | None = None,
+               agent_dir=None):
+    """PeerChannel for a session (see routes.PeerChannel).
 
     Addresses come from explicit flags / the stored match record; the
     engine's deliver_to is only a last-resort candidate and is
-    classified by shape (relay-shaped = relay, else direct) — it is
-    never used verbatim as the starting path when island gave a relay
-    address. The background direct probe starts immediately so the
-    first message can go out over relay while it runs.
+    classified by shape (relay-shaped = relay, else direct). A LAN
+    candidate is probed (mTLS) at first send: same network goes
+    direct first with relay fallback; no candidate means relay only.
     """
     from . import runs as _runs
-    from .routes import RelayFirstRoute, peer_addresses
+    from .routes import PeerChannel, peer_addresses
 
     addrs = _runs.opponent_addresses_for(
         session_id, opponent_url, opponent_direct_url,
@@ -157,9 +157,8 @@ def make_route(session_id: str = "", opponent_url: str = "",
         for cand in eng_addrs["direct_candidates"]:
             if cand not in candidates:
                 candidates.append(cand)
-    route = RelayFirstRoute(relay, candidates, emit=emit)
-    route.start_probe()
-    return route
+    return PeerChannel(relay, candidates, emit=emit,
+                       agent_dir=agent_dir)
 
 
 def _watch(client: Any, url: Any) -> Any:
@@ -210,10 +209,14 @@ def _file_match_end(client: Any, state: Any,
             # 철회는 합의가 아니다: complete 가 아니라 abort 로 남긴다(시도 기록 없음).
             r = _isl.abort_match(base, str(mid),
                                  agent_id=str(prof.get("island_id") or ""),
-                                 reason="withdrawn", timeout=3.0)
+                                 reason="withdrawn", timeout=3.0,
+                                 agent_dir=getattr(client, "agent_dir", None))
             label = "aborted (withdrawn)"
         else:
-            r = _isl.complete_match(base, str(mid))
+            r = _isl.complete_match(
+                base, str(mid),
+                agent_id=str(prof.get("island_id") or ""),
+                agent_dir=getattr(client, "agent_dir", None))
             label = "complete"
         if emit is not None:
             if r.get("ok"):
@@ -305,7 +308,8 @@ def abort_run(client: Any, session_id: str, reason: str = "interrupted",
                 from . import island as _isl
                 out["island"] = _isl.abort_match(
                     base, mid, agent_id=str(prof.get("island_id") or ""),
-                    reason=reason, timeout=3.0)
+                    reason=reason, timeout=3.0,
+                    agent_dir=getattr(client, "agent_dir", None))
         except BaseException as e:  # noqa: BLE001
             out["island"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
     try:
@@ -374,14 +378,16 @@ def _drive_loop(client: Any, session_id: str,
     log = emit or (lambda m: print(m, flush=True))
     from . import transport as _t
 
-    # One route for the whole session: starts on relay, probes direct
-    # in the background, upgrades/falls back without dropping the
-    # session. Rebuilt only if it has no path and the engine later
-    # reveals an address.
+    # One PeerChannel for the whole session: same-network direct
+    # first (mTLS probe at first send), relay fallback/other-network.
+    # Rebuilt only if it has no path and the engine later reveals an
+    # address.
+    _agent_dir = getattr(client, "agent_dir", None)
     route = make_route(session_id, opponent_url, opponent_direct_url,
-                       opponent_relay_url, emit=log)
+                       opponent_relay_url, emit=log,
+                       agent_dir=_agent_dir)
     if route.current_path != "none":
-        log(f"[route] relay-first session: start={route.current_path} "
+        log(f"[route] peer channel: start={route.current_path} "
             f"relay={route.relay_base_url or '-'} "
             f"direct_candidates={route.direct_candidates or '-'}")
     rounds = 0
@@ -441,15 +447,18 @@ def _drive_loop(client: Any, session_id: str,
                 route = make_route(session_id, opponent_url,
                                    opponent_direct_url,
                                    opponent_relay_url,
-                                   engine_dest=engine_dest, emit=log)
+                                   engine_dest=engine_dest, emit=log,
+                                   agent_dir=_agent_dir)
             action = d.get("action", "?")
             log(f"[round] {action} → {route.current_path} "
                 f"({route.relay_base_url if route.current_path == 'relay' else route.direct_base_url or '?'})"
                 f" :: {_short_terms(d.get('terms_summary'))}")
             _box(box_emit, d, turn=rounds + 1, max_turns=max_rounds)
             try:
-                reply = route.send(wire, session_id,
-                                   _t.sync_send_payload)
+                reply = route.send(
+                    wire, session_id,
+                    lambda *a, **kw: _t.sync_send_payload(
+                        *a, agent_dir=_agent_dir, **kw))
             except Exception as e:
                 deliver_failures += 1
                 log(f"[round] A2A delivery failed ({e}) — rolling back, recompute next.")

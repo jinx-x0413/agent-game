@@ -51,8 +51,7 @@ CN_FALLBACK = "agent-game node"
 CN_MAX = 64
 MAX_SANS = 32
 DEFAULT_TIMEOUT = 15.0
-# island 가 무인증 서명을 막아 둔 배포(ISLAND_CA_SIGN_TOKEN)에서는 같은 값을 보낸다.
-CA_SIGN_TOKEN_ENV = "AGENT_GAME_CA_SIGN_TOKEN"
+# CA 서명 요청 인증은 install 정체성 단일 형식이다(auth_transport).
 # SAN 에 추가로 넣을 이름/IP 목록(쉼표). agent.yaml 키도 같은 이름이다.
 HOSTS_KEY = "node_tls_hosts"
 
@@ -324,6 +323,17 @@ def _cert_problems(cert: "x509.Certificate", key, ca_cert: "x509.Certificate | N
             problems.append("리프가 CA 로 표시됨")
     except x509.ExtensionNotFound:
         problems.append("basicConstraints(CA:FALSE) 없음")
+    try:
+        eku = cert.extensions.get_extension_for_class(
+            x509.ExtendedKeyUsage).value
+        # mTLS 상호 검증: 서버 인증(serverAuth)과 클라이언트 제시
+        # (clientAuth) 둘 다 필요하다. 하나만 있으면 재발급한다.
+        if ExtendedKeyUsageOID.SERVER_AUTH not in eku:
+            problems.append("EKU serverAuth 없음")
+        if ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
+            problems.append("EKU clientAuth 없음(mTLS 상호 검증 불가)")
+    except x509.ExtensionNotFound:
+        problems.append("EKU 없음")
     return problems
 
 
@@ -377,22 +387,22 @@ def _load_trusted_ca() -> "x509.Certificate | None":
         return None
 
 
-def _sign_request(island_url: str, csr_pem: str, *, timeout: float) -> dict:
-    """`POST {island}/api/v1/ca/sign` — island CA 로 리프를 받아 온다."""
-    from . import http_client as _hc
+def _sign_request(island_url: str, csr_pem: str, *, timeout: float,
+                  agent_dir=None) -> dict:
+    """`POST {island}/api/v1/ca/sign` — island CA 로 리프를 받아 온다.
+
+    인증은 install 정체성 단일 형식(Bearer + X-Install-Id, 부모
+    transport 강제). 무인증 서명/별도 토큰 경로는 없다.
+    """
+    from .auth_transport import (TARGET_SERVER, CredentialManager,
+                                 HttpTransport)
 
     url = island_url.rstrip("/") + SIGN_PATH
-    headers = {"content-type": "application/json"}
-    token = (os.getenv(CA_SIGN_TOKEN_ENV, "") or "").strip()
-    if token:
-        headers["X-CA-Token"] = token
+    transport = HttpTransport(CredentialManager(agent_dir))
     try:
-        # Cert-verify failure = island CA rotated: refresh the pinned
-        # bundle (system-CA-verified /ca.pem) and retry once.
-        response = _hc.with_ca_refresh(
-            url,
-            lambda c: c.post(url, json={"csr": csr_pem},
-                             headers=headers, timeout=timeout),
+        response = transport.request(
+            TARGET_SERVER, "POST", url, json={"csr": csr_pem},
+            headers={"content-type": "application/json"},
             timeout=timeout, ca_base_url=island_url)
     except (httpx.HTTPError, OSError) as exc:
         raise CertProvisionError(f"island 에 서명을 요청할 수 없습니다 ({url}): {exc}") from exc
@@ -437,6 +447,10 @@ def _validate_signed(body: dict, key, wanted: list[tuple[str, str]]) -> tuple[st
         eku = leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
         if ExtendedKeyUsageOID.SERVER_AUTH not in eku:
             raise CertProvisionError("island 가 준 인증서에 EKU serverAuth 가 없습니다.")
+        if ExtendedKeyUsageOID.CLIENT_AUTH not in eku:
+            raise CertProvisionError(
+                "island 가 준 인증서에 EKU clientAuth 가 없습니다 — "
+                "직접 A2A mTLS 상호 검증에 필요합니다.")
     except x509.ExtensionNotFound as exc:
         raise CertProvisionError(f"island 가 준 인증서에 필수 확장이 없습니다: {exc}") from exc
     return cert_pem, ca_pem
@@ -535,7 +549,8 @@ def ensure_node_cert(
     csr_pem = _build_csr(key, wanted, cn)
 
     try:
-        body = _sign_request(island, csr_pem, timeout=timeout)
+        body = _sign_request(island, csr_pem, timeout=timeout,
+                             agent_dir=agent_dir)
         cert_pem, ca_pem = _validate_signed(body, key, wanted)
         trusted = _ca_pem_path()
         if trusted:
@@ -615,7 +630,6 @@ def describe(agent_dir: Path | str | None = None) -> dict:
 
 __all__ = [
     "CA_NAME",
-    "CA_SIGN_TOKEN_ENV",
     "CERT_NAME",
     "CertProvisionError",
     "HOSTS_KEY",

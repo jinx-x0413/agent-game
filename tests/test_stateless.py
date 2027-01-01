@@ -242,10 +242,10 @@ class TestTurnRecordScrub(unittest.TestCase):
         from agent_game_sdk import island, tls
         with self.assertRaises(tls.TlsError):
             island.post_turn("http://192.0.2.40:8001", "m1",
-                             {"seq": 1, "kind": "counter"}, "a", "s")
+                             {"seq": 1, "kind": "counter"}, "a")
         with self.assertRaises(tls.TlsError):
             island.post_agreement("http://island.example", "m1", "agreed",
-                                  {}, "x", "a", "s")
+                                  {}, "x", "a")
 
 
 class _IslandHandler(http.server.BaseHTTPRequestHandler):
@@ -279,22 +279,25 @@ class TestIslandReporting(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
 
-    def test_turn_and_agreement_use_bearer_and_agent_header(self):
+    def test_turn_and_agreement_use_install_identity(self):
         from agent_game_sdk import island
         res = island.post_turn(self.url, "match_1",
                                {"seq": 1, "ts": "2026-12-08T00:00:00+00:00",
                                 "from_agent": "agent_me", "to_agent": "agent_peer",
                                 "role": "buyer", "kind": "counter",
                                 "body": {"terms": {"price": 1}, "action": "start"}},
-                               "agent_me", "sec_me")
+                               "agent_me")
         self.assertTrue(res["ok"])
         self.assertEqual(res["hash"], _hash("ledger-1"))
         call = _IslandHandler.seen[-1]
         self.assertEqual(call["path"], "/api/v1/matches/match_1/turns")
-        self.assertEqual(call["headers"].get("X-Agent-Id"), "agent_me")
-        self.assertEqual(call["headers"].get("Authorization"), "Bearer sec_me")
+        self.assertIsNone(call["headers"].get("X-Agent-Id"))
+        self.assertTrue(call["headers"].get("X-Install-Id"))
+        self.assertTrue(call["headers"].get("Authorization", "")
+                        .startswith("Bearer "))
+        self.assertEqual(call["body"]["agent_id"], "agent_me")
         island.post_agreement(self.url, "match_1", "agreed", {"price": 1},
-                              "peer accept", "agent_me", "sec_me")
+                              "peer accept", "agent_me")
         self.assertEqual(_IslandHandler.seen[-1]["path"],
                          "/api/v1/matches/match_1/agreement")
         self.assertEqual(_IslandHandler.seen[-1]["body"]["status"], "agreed")
@@ -305,8 +308,8 @@ class TestIslandReporting(unittest.TestCase):
                "from_agent": "agent_me", "to_agent": "",
                "role": "buyer", "kind": "counter",
                "body": {"terms": {"price": 2}, "action": "turn"}}
-        island.post_turn(self.url, "match_1", rec, "a", "s")
-        island.post_turn(self.url, "match_1", rec, "a", "s")
+        island.post_turn(self.url, "match_1", rec, "a")
+        island.post_turn(self.url, "match_1", rec, "a")
         self.assertEqual([c["body"]["seq"] for c in _IslandHandler.seen], [2, 2])
 
 
@@ -372,7 +375,7 @@ class TestMcpStatelessContract(unittest.TestCase):
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/mcp"
         self.env = mock.patch.dict(os.environ, {
-            "AGENT_GAME_TOKEN": "sec_me", "AGENT_GAME_AGENT_ID": "agent_me",
+            "AGENT_GAME_AGENT_ID": "agent_me",
             "JEV_API_KEY": "jev-key", "LLM_API_KEY": "llm-key",
             "AGENT_GAME_ALLOW_LOCAL_MCP": "1"}, clear=False)
         self.env.start()
@@ -399,8 +402,10 @@ class TestMcpStatelessContract(unittest.TestCase):
                     "conditions", "history", "last_offer", "deadline"):
             self.assertIn(key, args)
         self.assertEqual(args["turn_seq"], 1)
-        self.assertEqual(call["headers"].get("X-Agent-Id"), "agent_me")
-        self.assertEqual(call["headers"].get("Authorization"), "Bearer sec_me")
+        self.assertIsNone(call["headers"].get("X-Agent-Id"))
+        self.assertTrue(call["headers"].get("X-Install-Id"))
+        self.assertTrue(call["headers"].get("Authorization", "")
+                        .startswith("Bearer "))
         self.assertEqual(call["headers"].get("X-JEV-API-KEY"), "jev-key")
         self.assertEqual(call["headers"].get("X-LLM-API-KEY"), "llm-key")
 

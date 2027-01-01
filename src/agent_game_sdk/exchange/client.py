@@ -3,7 +3,8 @@
 기존 A2A 보고 경로(`island.post_turn`)와 같은 보안 결정을 쓴다.
 - 주소는 `tls.require_secure_base` 를 통과해야 한다(공인 호스트 https, 루프백만 http).
 - HTTP 클라이언트는 `http_client.sync_client` (시스템/지정 CA, trust_env=False).
-- 인증은 매 호출 `X-Agent-Id` + `Authorization: Bearer <island secret>`.
+- 인증은 매 호출 install 정체성(`Authorization: Bearer <install_secret>` +
+  `X-Install-Id`, auth_transport 부모가 강제). agent_id는 식별자일 뿐이다.
 
 차단(403 agent_blocked)은 `client.AgentBlocked` 로 올려, CLI 가 사유를 그대로
 보여 주고 재시도하지 않게 한다.
@@ -12,8 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .. import http_client as _hc
 from .. import tls as _tls
+from ..auth_transport import TARGET_SERVER, CredentialManager, HttpTransport
 from ..client import AgentBlocked
 
 
@@ -35,13 +36,13 @@ class IslandExchangeClient:
         base_url: str,
         *,
         agent_id: str,
-        secret: str,
+        agent_dir=None,
         timeout: float = 20.0,
     ) -> None:
         self.base_url = _tls.require_secure_base(base_url, "island").rstrip("/")
         self.agent_id = (agent_id or "").strip()
-        self.secret = secret or ""
         self.timeout = float(timeout)
+        self._transport = HttpTransport(CredentialManager(agent_dir))
 
     # -- request ----------------------------------------------------
     def _request(
@@ -52,22 +53,17 @@ class IslandExchangeClient:
         json: Any = None,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not self.agent_id or not self.secret:
+        if not self.agent_id:
             raise ExchangeClientError(
                 "identity_missing",
                 "island 자격이 없습니다. `agent-game register`로 identity.json을 만드세요.",
             )
-        headers = {
-            "X-Agent-Id": self.agent_id,
-            "Authorization": f"Bearer {self.secret}",
-            "Content-Type": "application/json",
-        }
-        client = _hc.sync_client(self.base_url, timeout=self.timeout)
         try:
-            response = client.request(
-                method, self.base_url + path, json=json, params=params,
-                headers=headers, timeout=self.timeout,
-            )
+            response = self._transport.request(
+                TARGET_SERVER, method, self.base_url + path,
+                json=json, params=params,
+                headers={"Content-Type": "application/json"},
+                timeout=self.timeout, ca_base_url=self.base_url)
         except Exception as exc:
             from .. import url_check
 

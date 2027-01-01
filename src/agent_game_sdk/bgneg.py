@@ -277,9 +277,10 @@ def _leave_queue(client: Any, ticket_id: str) -> None:
         from . import island as _isl
         from .agent import island_url as _island_url
         prof = getattr(client, "profile", {}) or {}
-        if prof.get("island_id") and prof.get("island_secret"):
+        if prof.get("island_id"):
             _isl.leave_queue(_island_url(prof), ticket_id,
-                             prof["island_id"], prof["island_secret"])
+                             prof["island_id"],
+                             agent_dir=getattr(client, "agent_dir", None))
     except Exception:
         pass
 

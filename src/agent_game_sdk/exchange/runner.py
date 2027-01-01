@@ -32,7 +32,7 @@ def _client(prof: dict[str, Any]) -> IslandExchangeClient:
     return IslandExchangeClient(
         _island_base(prof),
         agent_id=str(prof.get("island_id") or ""),
-        secret=str(prof.get("island_secret") or ""),
+        agent_dir=prof.get("dir") or None,
     )
 
 
@@ -175,7 +175,6 @@ def _default_decider(prof: dict[str, Any]) -> Callable[[str, bool], dict[str, An
         args: dict[str, Any] = {
             "island_url": _island_base(prof),
             "agent_id": str(prof.get("island_id") or ""),
-            "agent_secret": str(prof.get("island_secret") or ""),
             "match_id": match_id,
             "dry_run": bool(dry_run),
         }

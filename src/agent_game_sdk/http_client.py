@@ -56,25 +56,42 @@ def _bundle_stamp() -> tuple:
         return (path, 0, 0)
 
 
+def _cert_stamp(client_cert) -> tuple:
+    if not client_cert:
+        return ()
+    import os
+
+    out = []
+    for path in client_cert:
+        try:
+            st = os.stat(path)
+            out.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((path, 0, 0))
+    return tuple(out)
+
+
 def _key(url: str, timeout: float, connect_timeout: float,
-         trust: str = tls.TRUST_SYSTEM) -> tuple:
+         trust: str = tls.TRUST_SYSTEM, client_cert=None) -> tuple:
     # Bundle stamp only matters for direct trust; system-trust clients
     # must not be rebuilt (or widened) when the island CA rotates.
     stamp = _bundle_stamp() if trust == tls.TRUST_DIRECT else ("", 0, 0)
     return (tls.origin(url), round(float(timeout), 3),
             round(float(connect_timeout), 3), stamp,
-            tls.pin_value(), trust)
+            tls.pin_value(), trust, _cert_stamp(client_cert))
 
 
 def build_kwargs(url: str, *, timeout: float = 30.0,
                  connect_timeout: float = 5.0,
-                 trust: str = tls.TRUST_SYSTEM) -> dict[str, Any]:
+                 trust: str = tls.TRUST_SYSTEM,
+                 client_cert=None,
+                 headers: dict[str, str] | None = None) -> dict[str, Any]:
     """TLS/transport kwargs for a client built elsewhere (a2a transport).
 
     Default trust is system-only (tunnel https). Direct LAN A2A passes
     trust="direct" to add the island CA bundle for peer verification.
     """
-    verify = tls.verify_for(url, trust=trust)
+    verify = tls.verify_for(url, trust=trust, client_cert=client_cert)
     pin = tls.pin_value()
     if pin and verify is not False:
         # Fail fast with a readable error before any request goes out.
@@ -85,15 +102,16 @@ def build_kwargs(url: str, *, timeout: float = 30.0,
         "follow_redirects": False,
         "timeout": httpx.Timeout(float(timeout), connect=float(connect_timeout)),
         "limits": _limits(),
-        "headers": {"User-Agent": USER_AGENT},
+        "headers": {"User-Agent": USER_AGENT, **(headers or {})},
     }
 
 
 def sync_client(url: str, *, timeout: float = 30.0,
                 connect_timeout: float = 5.0,
-                trust: str = tls.TRUST_SYSTEM) -> httpx.Client:
+                trust: str = tls.TRUST_SYSTEM,
+                client_cert=None) -> httpx.Client:
     """Process-wide client for one origin + timeout, built once."""
-    key = _key(url, timeout, connect_timeout, trust)
+    key = _key(url, timeout, connect_timeout, trust, client_cert)
     client = _SYNC.get(key)
     if client is not None and not client.is_closed:
         return client
@@ -103,17 +121,26 @@ def sync_client(url: str, *, timeout: float = 30.0,
             return client
         client = httpx.Client(**build_kwargs(url, timeout=timeout,
                                              connect_timeout=connect_timeout,
-                                             trust=trust))
+                                             trust=trust,
+                                             client_cert=client_cert))
         _SYNC[key] = client
         return client
 
 
 async def async_client(url: str, *, timeout: float = 120.0,
                        connect_timeout: float = 10.0,
-                       trust: str = tls.TRUST_SYSTEM) -> httpx.AsyncClient:
-    """One AsyncClient per (event loop, origin, timeout)."""
+                       trust: str = tls.TRUST_SYSTEM,
+                       client_cert=None,
+                       headers: dict[str, str] | None = None) -> httpx.AsyncClient:
+    """One AsyncClient per (event loop, origin, timeout).
+
+    ``headers`` (auth proof for relay A2A) are baked at build; callers
+    with per-send headers must not share the cached client across
+    identities -- the proof headers join the cache key via origin only
+    because one process serves one install identity.
+    """
     loop = asyncio.get_running_loop()
-    key = _key(url, timeout, connect_timeout, trust)
+    key = _key(url, timeout, connect_timeout, trust, client_cert)
     with _ASYNC_LOCK:
         per_loop = _ASYNC.setdefault(loop, {})
         client = per_loop.get(key)
@@ -121,7 +148,9 @@ async def async_client(url: str, *, timeout: float = 120.0,
             return client
     client = httpx.AsyncClient(**build_kwargs(url, timeout=timeout,
                                               connect_timeout=connect_timeout,
-                                              trust=trust))
+                                              trust=trust,
+                                              client_cert=client_cert,
+                                              headers=headers))
     with _ASYNC_LOCK:
         per_loop = _ASYNC.setdefault(loop, {})
         existing = per_loop.get(key)
@@ -207,7 +236,8 @@ def _refresh_ca(url: str, ca_base_url: str = "") -> bool:
 def with_ca_refresh(url: str, fn, *, timeout: float = 30.0,
                     connect_timeout: float = 5.0,
                     ca_base_url: str = "",
-                    trust: str = tls.TRUST_SYSTEM):
+                    trust: str = tls.TRUST_SYSTEM,
+                    client_cert=None):
     """Run fn(client). CA-refresh retry applies ONLY to direct trust:
     tunnel https/wss verifies with system CAs, so an island CA rotation
     can never break it and refreshing the bundle there is meaningless.
@@ -215,7 +245,8 @@ def with_ca_refresh(url: str, fn, *, timeout: float = 30.0,
     (system-CA-verified /ca.pem fetch, atomic replace) and retries ONCE.
     No verify=False fallback, ever."""
     client = sync_client(url, timeout=timeout,
-                         connect_timeout=connect_timeout, trust=trust)
+                         connect_timeout=connect_timeout, trust=trust,
+                         client_cert=client_cert)
     try:
         return fn(client)
     except Exception as exc:
@@ -226,17 +257,20 @@ def with_ca_refresh(url: str, fn, *, timeout: float = 30.0,
             raise
     close_sync()
     client = sync_client(url, timeout=timeout,
-                         connect_timeout=connect_timeout, trust=trust)
+                         connect_timeout=connect_timeout, trust=trust,
+                         client_cert=client_cert)
     return fn(client)
 
 
 async def async_with_ca_refresh(url: str, fn, *, timeout: float = 120.0,
                                 connect_timeout: float = 10.0,
                                 ca_base_url: str = "",
-                                trust: str = tls.TRUST_SYSTEM):
+                                trust: str = tls.TRUST_SYSTEM,
+                                client_cert=None):
     """Async twin of with_ca_refresh (refresh only for direct trust)."""
     client = await async_client(url, timeout=timeout,
-                                connect_timeout=connect_timeout, trust=trust)
+                                connect_timeout=connect_timeout, trust=trust,
+                                client_cert=client_cert)
     try:
         return await fn(client)
     except Exception as exc:
@@ -247,5 +281,6 @@ async def async_with_ca_refresh(url: str, fn, *, timeout: float = 120.0,
             raise
     await aclose_async()
     client = await async_client(url, timeout=timeout,
-                                connect_timeout=connect_timeout, trust=trust)
+                                connect_timeout=connect_timeout, trust=trust,
+                                client_cert=client_cert)
     return await fn(client)

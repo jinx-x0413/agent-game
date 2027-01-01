@@ -273,7 +273,8 @@ TRUST_DIRECT = "direct"   # direct LAN A2A: system CAs + island CA bundle
 
 
 def build_context(url: str = "", *, pin: str = "", extra_ca: str = "",
-                  trust: str = TRUST_SYSTEM) -> ssl.SSLContext:
+                  trust: str = TRUST_SYSTEM,
+                  client_cert: tuple[str, str] | None = None) -> ssl.SSLContext:
     """One SSLContext per client: TLS>=1.2, verification always on.
 
     ``trust="system"`` (default): platform store only. Island/MCP/relay
@@ -300,6 +301,10 @@ def build_context(url: str = "", *, pin: str = "", extra_ca: str = "",
         ctx.load_verify_locations(cafile=bundle)
     if extra_ca and extra_ca != bundle:
         ctx.load_verify_locations(cafile=extra_ca)
+    if client_cert:
+        # mTLS: present this node's island-CA-signed certificate so the
+        # peer can verify us the same way we verify it (direct A2A).
+        ctx.load_cert_chain(certfile=client_cert[0], keyfile=client_cert[1])
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -311,13 +316,14 @@ def build_context(url: str = "", *, pin: str = "", extra_ca: str = "",
     return ctx
 
 
-def verify_for(url: str, *, trust: str = TRUST_SYSTEM):
+def verify_for(url: str, *, trust: str = TRUST_SYSTEM,
+               client_cert: tuple[str, str] | None = None):
     """httpx ``verify`` value for a base URL (SSLContext or False for loopback)."""
     text = require_secure_base(url)
     parts = urlsplit(text)
     if (parts.scheme or "").lower() == "http":
         return False  # loopback only, enforced above
-    return build_context(text, trust=trust)
+    return build_context(text, trust=trust, client_cert=client_cert)
 
 
 @dataclass

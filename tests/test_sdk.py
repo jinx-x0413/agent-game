@@ -83,7 +83,7 @@ class TestWithProfile(unittest.TestCase):
         merged = c._with_profile({"name": "explicit", "action": "start"})
         self.assertEqual(merged["name"], "explicit")
         self.assertEqual(merged["island_id"], "prof-id")
-        self.assertEqual(merged["island_secret"], "prof-sec")
+        self.assertNotIn("island_secret", merged)  # never an MCP arg
         self.assertEqual(merged["private_context"], "prof-ctx")
         self.assertIn("a", merged["constraints"])
 
@@ -151,7 +151,7 @@ class TestTurnIdentity(unittest.TestCase):
         tool, args = c.sent[0]
         self.assertEqual(tool, "game_decide")
         self.assertEqual(args["island_id"], "agent_x")
-        self.assertEqual(args["island_secret"], "sec_x")
+        self.assertNotIn("island_secret", args)
         self.assertEqual(args["session_id"], "s1")
 
     def test_run_record_events_carry_island_identity(self):
@@ -163,7 +163,7 @@ class TestTurnIdentity(unittest.TestCase):
         self.assertEqual(tools, ["game_run", "game_record", "game_events"])
         for _, args in c.sent:
             self.assertEqual(args["island_id"], "agent_x")
-            self.assertEqual(args["island_secret"], "sec_x")
+            self.assertNotIn("island_secret", args)
 
 
 class TestResolveDest(unittest.TestCase):
@@ -451,7 +451,7 @@ class TestPublicHostFor(unittest.TestCase):
         self.assertEqual(_runner._watch(object(), "http://127.0.0.1:1/x"),
                          "http://127.0.0.1:1/x")
 
-    def test_leave_queue_sends_bearer_and_agent(self):
+    def test_leave_queue_sends_install_identity(self):
         from unittest import mock
 
         from agent_game_sdk import island as _isl
@@ -475,18 +475,25 @@ class TestPublicHostFor(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def delete(self, url, params=None, headers=None):
-                seen.update(url=url, params=params, headers=headers)
+            def request(self, method, url, params=None, headers=None, **kw):
+                seen.update(method=method, url=url, params=params,
+                            headers=headers)
                 return FakeResp()
+
+            def close(self):
+                pass
 
         # TLS policy: a non-loopback island is https only, and the SDK builds
         # shared clients through http_client (one TLS decision per client).
         with mock.patch("agent_game_sdk.island._hc.sync_client", lambda *a, **k: FakeClient()):
-            out = _isl.leave_queue("https://island.example:8001", "q_1", "agent_x", "sec_x")
+            out = _isl.leave_queue("https://island.example:8001", "q_1", "agent_x")
         self.assertTrue(out["ok"])
+        self.assertEqual(seen["method"], "DELETE")
         self.assertIn("/api/v1/queue/q_1", seen["url"])
         self.assertEqual(seen["params"], {"agent_id": "agent_x"})
-        self.assertEqual(seen["headers"], {"Authorization": "Bearer sec_x"})
+        self.assertTrue(seen["headers"]["X-Install-Id"])
+        self.assertTrue(seen["headers"]["Authorization"].startswith("Bearer "))
+        self.assertNotIn("X-Agent-Id", seen["headers"])
 
     def test_queue_leave_help_lists_command(self):
         import subprocess

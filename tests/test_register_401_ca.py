@@ -66,19 +66,15 @@ class DirCase(unittest.TestCase):
 
 class TestEnrollPrecedence(DirCase):
     def test_ticket_beats_stale_identity(self):
-        prof = {"island_id": "agent_old", "island_secret": "stale",
+        prof = {"island_id": "agent_old",
                 "relay_enroll_id": "enr_new",
-                "relay_enroll_token": "tok_new"}
+                "relay_enroll_token": "tok_new"}  # legacy, ignored
         creds = node_mod.relay_credentials(prof)
-        self.assertEqual(creds["enroll_id"], "enr_new")
-        self.assertEqual(creds["enroll_token"], "tok_new")
-        # Stale identity is not presented at all in enroll mode.
-        self.assertEqual(creds["agent_id"], "")
-        self.assertEqual(creds["secret"], "")
+        self.assertEqual(creds, {"agent_id": "", "enroll_id": "enr_new"})
 
     def test_identity_used_when_no_ticket(self):
         creds = node_mod.relay_credentials(
-            {"island_id": "a1", "island_secret": "s1"})
+            {"island_id": "a1"})
         self.assertEqual(creds["agent_id"], "a1")
         self.assertEqual(creds["enroll_id"], "")
 
@@ -109,14 +105,14 @@ class TestEnrollPrecedence(DirCase):
 
         link = relay_mod.RelayLink(
             "wss://island.example/island/relay/ws", connect=connect,
-            enroll_id="e1", enroll_token="t1",
+            enroll_id="e1",
             sleep=lambda _s: asyncio.sleep(0))
-        # Returns "registered" so relay_loop reconnects as a2/s2
+        # Returns "registered" so relay_loop reconnects as a2
         # instead of staying on the one-shot ticket socket.
         self.assertEqual(asyncio.run(link.run()), "registered")
 
     def test_bookkeeping_clears_ticket_and_saves_new_identity(self):
-        agent_mod.save_identity(str(self.dir), "agent_old", "stale")
+        agent_mod.save_identity(str(self.dir), "agent_old")
         agent_mod.persist_relay_ticket(str(self.dir), {
             "ws_url": "wss://island.example/island/relay/ws",
             "enroll_id": "e1", "enroll_token": "t1"})
@@ -127,13 +123,14 @@ class TestEnrollPrecedence(DirCase):
                       "enroll_id": "e1", "enroll_token": "t1"}})
         prof = agent_mod.load_agent(str(self.dir))
         self.assertEqual(prof["island_id"], "agent_new")
-        self.assertEqual(prof["island_secret"], "fresh")
+        self.assertNotIn("island_secret", prof)
         self.assertNotIn("relay_enroll_id", prof)
+        self.assertNotIn("relay_enroll_token", prof)
 
 
 class TestWaitForChange(DirCase):
     def test_old_identity_does_not_satisfy_wait(self):
-        agent_mod.save_identity(str(self.dir), "agent_old", "stale")
+        agent_mod.save_identity(str(self.dir), "agent_old")
         before = agent_mod.identity_snapshot(str(self.dir))
         clock = [0.0]
         out = agent_mod.wait_for_identity_change(
@@ -142,18 +139,18 @@ class TestWaitForChange(DirCase):
             monotonic=lambda: clock[0])
         self.assertIsNone(out)  # PENDING, never false success
 
-    def test_new_secret_satisfies_wait(self):
-        agent_mod.save_identity(str(self.dir), "agent_old", "stale")
+    def test_new_agent_id_satisfies_wait(self):
+        agent_mod.save_identity(str(self.dir), "agent_old")
         before = agent_mod.identity_snapshot(str(self.dir))
-        agent_mod.save_identity(str(self.dir), "agent_old", "rotated")
+        agent_mod.save_identity(str(self.dir), "agent_new")
         out = agent_mod.wait_for_identity_change(
             str(self.dir), before, timeout=1.0)
-        self.assertEqual(out["island_secret"], "rotated")
+        self.assertEqual(out["island_id"], "agent_new")
 
-    def test_same_secret_reissue_counts_via_marker(self):
-        agent_mod.save_identity(str(self.dir), "a1", "same")
+    def test_same_id_reissue_counts_via_marker(self):
+        agent_mod.save_identity(str(self.dir), "a1")
         before = agent_mod.identity_snapshot(str(self.dir))
-        agent_mod.save_identity(str(self.dir), "a1", "same")
+        agent_mod.save_identity(str(self.dir), "a1")
         out = agent_mod.wait_for_identity_change(
             str(self.dir), before, timeout=1.0)
         self.assertIsNotNone(out)
@@ -173,13 +170,13 @@ class TestVerifyRegistration(unittest.TestCase):
     def _verify(self, responses):
         calls = []
 
-        def fake_post(island_url, url, *, timeout, **kw):
-            calls.append(url)
+        def fake_request(island_url, method, path, **kw):
+            calls.append(path)
             return responses.pop(0)
 
-        with mock.patch.object(island_mod, "_post_ca", fake_post):
+        with mock.patch.object(island_mod, "_request", fake_request):
             return island_mod.verify_registration(
-                "https://island.example/island", "a1", "s1",
+                "https://island.example/island", "a1",
                 attempts=2, sleep=lambda _s: None), calls
 
     def test_verified_by_heartbeat(self):
@@ -202,9 +199,9 @@ class TestVerifyRegistration(unittest.TestCase):
         def boom(*a, **kw):
             raise ConnectionError("down")
 
-        with mock.patch.object(island_mod, "_post_ca", boom):
+        with mock.patch.object(island_mod, "_request", boom):
             out = island_mod.verify_registration(
-                "https://island.example/island", "a1", "s1",
+                "https://island.example/island", "a1",
                 attempts=1, sleep=lambda _s: None)
         self.assertFalse(out["ok"])
         self.assertEqual(out["status"], "unverified")
@@ -290,7 +287,7 @@ class TestCaRefresh(DirCase):
 
 class TestMcp401Recovery(DirCase):
     def _client(self):
-        agent_mod.save_identity(str(self.dir), "agent_old", "stale")
+        agent_mod.save_identity(str(self.dir), "agent_old")
         with mock.patch.object(
                 client_mod.AgentGameClient, "__init__",
                 lambda self, *a, **kw: None):
@@ -315,7 +312,7 @@ class TestMcp401Recovery(DirCase):
             return {"ok": True, "status": "waiting", "ticket_id": "t1"}
 
         def fake_reregister(agent_dir, port, reason, force=False):
-            agent_mod.save_identity(agent_dir, "agent_new", "fresh")
+            agent_mod.save_identity(agent_dir, "agent_new")
             return True
 
         with mock.patch.object(c, "_call_once", fake_once), \
@@ -326,9 +323,9 @@ class TestMcp401Recovery(DirCase):
                            "island_secret": "stale"})
         self.assertTrue(out["ok"])
         self.assertEqual(len(calls), 2)
-        # Retry carries the FRESH identity, not the stale args.
+        # Retry carries the FRESH agent_id; no secret ever rides args.
         self.assertEqual(calls[1]["island_id"], "agent_new")
-        self.assertEqual(calls[1]["island_secret"], "fresh")
+        self.assertNotIn("island_secret", calls[1])
 
     def test_401_recovery_failure_surfaces_clear_error(self):
         c = self._client()

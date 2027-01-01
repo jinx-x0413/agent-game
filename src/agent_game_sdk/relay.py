@@ -2,8 +2,9 @@
 
 island's relay contract (`island-relay/1`):
 
-  node -> island  GET {ws_url}?agent_id=<id>   Authorization: Bearer <secret>
-                  X-Agent-Id: <id>
+  node -> island  GET {ws_url}?agent_id=<id>
+                  Authorization: Bearer <install_secret>
+                  X-Install-Id: <install_id>
   island -> node  {"type":"hello",...}
   island -> node  {"type":"request","id":..,"method":..,"path":..,"query":..,
                     "headers":{..},"body":"<base64>"}
@@ -13,13 +14,13 @@ island's relay contract (`island-relay/1`):
   island -> node  {"type":"ping","at":..}   ->  {"type":"pong","at":..}
   node -> island  {"type":"heartbeat","status":"online"}
 
-Install identity on enroll: the connect also carries X-Install-Id /
-X-Install-Secret headers (stable install identity, install_identity.py)
-so island can bind/verify the install on the relay path too — headers,
-never query params, so the secret stays out of URLs/logs. instance_id
-legacy semantics: X-Install-Id IS the instance_id value.
+Authentication is the install identity only, in the single header
+format assembled by auth_transport.WebSocketTransport -- on enroll and
+on reconnect alike. agent_id / enroll id ride the query as identifiers
+(never credentials; there is no enroll token and no agent secret), and
+the install secret stays out of URLs/logs.
 
-Reconnect uses the stored agent_id + secret (the enroll ticket is one-shot),
+Reconnect presents the same install identity (enroll is one-shot),
 with 1s -> 2s -> 4s ... capped at 30s. Relay traffic over wss; ws:// is only
 accepted for a loopback island (logged once as a dev-only exception).
 """
@@ -33,6 +34,8 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
 from . import tls as _tls
+from .auth_transport import (TARGET_SERVER, CredentialManager,
+                             WebSocketTransport)
 
 BACKOFF_START = 1.0
 BACKOFF_CAP = 30.0
@@ -58,7 +61,6 @@ _TERMINAL_PREFIXES = (
     "registered_failed:",
     "error:invalid_enrollment",
     "error:unknown_agent",
-    "error:invalid_secret",
     "error:missing_credentials",
     "error:agent_blocked",
     "closed:4401",
@@ -115,51 +117,15 @@ def relay_socket_url(payload: dict | None = None, island_url: str = "") -> str:
     return _tls.require_wss(url)
 
 
-def _connect_factory(ws_url: str, *, agent_id: str = "", secret: str = "",
-                     enroll_id: str = "", enroll_token: str = "",
-                     install_id: str = "", install_secret: str = ""):
-    try:
-        import websockets
-    except Exception as exc:  # pragma: no cover - dependency guard
-        raise RelayUnavailable(
-            "websockets가 설치되어 있지 않습니다: pip install 'websockets>=12'") from exc
-    headers = {"X-Agent-Id": agent_id or ""}
-    if install_id:
-        headers["X-Install-Id"] = install_id
-        headers["X-Instance-Id"] = install_id  # legacy mirror
-    if install_secret:
-        # Only over wss (require_wss enforces it; plain ws survives
-        # solely for a loopback island, the SDK's dev exception).
-        headers["X-Install-Secret"] = install_secret
-    token = enroll_token or secret
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    url = ws_url
-    if enroll_id:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}enroll={enroll_id}"
-    elif agent_id:
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}agent_id={agent_id}"
-    ssl_ctx = None
-    if (urlsplit(ws_url).scheme or "").lower() == "wss":
-        # Tunnel wss: system CAs only (public cert at the entry point).
-        # The island CA bundle is for direct LAN A2A peer verification.
-        ssl_ctx = _tls.build_context(ws_url, trust=_tls.TRUST_SYSTEM)
-        pin = _tls.pin_value()
-        if pin:
-            _tls.handshake(ws_url.replace("wss://", "https://", 1), pin=pin)
-
-    async def _connect():
-        try:
-            return await websockets.connect(url, additional_headers=headers,
-                                            ssl=ssl_ctx, ping_interval=None,
-                                            max_size=2 * 1024 * 1024)
-        except TypeError:  # websockets < 13
-            return await websockets.connect(url, extra_headers=headers,
-                                            ssl=ssl_ctx, ping_interval=None,
-                                            max_size=2 * 1024 * 1024)
-    return _connect
+def _connect_factory(ws_url: str, *, agent_id: str = "",
+                     enroll_id: str = "",
+                     install_id: str = "", install_secret: str = "",
+                     agent_dir=None):
+    """Authenticated connect callable (parent transport owns the proof)."""
+    transport = WebSocketTransport(CredentialManager(
+        agent_dir, install_id=install_id, install_secret=install_secret))
+    return transport.connect(TARGET_SERVER, ws_url, agent_id=agent_id,
+                             enroll_id=enroll_id)
 
 
 async def serve_connection(conn, *, dispatch: Dispatch,
@@ -280,9 +246,8 @@ async def _serve_frames(conn, *, lg, send, serve_request, tasks,
             if stop_after_registered:
                 # Enroll socket: registration just completed and the
                 # fresh identity is persisted (on_registered). Close
-                # and reconnect as that identity — staying on the
-                # one-shot ticket socket, or reconnecting with the
-                # stale pre-register secret, is the 401 bug.
+                # and reconnect naming that agent — staying on the
+                # one-shot enroll socket is the stale-identity bug.
                 return "registered"
             continue
         if ftype == "request":
@@ -296,33 +261,31 @@ async def _serve_frames(conn, *, lg, send, serve_request, tasks,
 class RelayLink:
     """Keeps one relay socket open; reconnects with exponential backoff."""
 
-    def __init__(self, ws_url: str, *, agent_id: str = "", secret: str = "",
+    def __init__(self, ws_url: str, *, agent_id: str = "",
                  dispatch: Dispatch | None = None,
                  connect: Callable[[], Awaitable[Any]] | None = None,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                  on_registered: Callable[[dict], None] | None = None,
                  on_hello: Callable[[dict], None] | None = None,
-                 enroll_id: str = "", enroll_token: str = "",
-                 install_id: str = "", install_secret: str = "") -> None:
+                 enroll_id: str = "",
+                 install_id: str = "", install_secret: str = "",
+                 agent_dir=None) -> None:
         self.ws_url = _tls.require_wss(ws_url)
         self.agent_id = agent_id
-        self.secret = secret
         self.dispatch = dispatch
-        # Relay-first registration: with no identity yet, the one-shot
-        # enroll ticket authenticates this outbound socket and island
-        # completes registration over it (`registered` frame).
+        # Relay-first registration: with no agent identity yet, the
+        # enroll id names the pending registration and the install
+        # identity authenticates this outbound socket; island completes
+        # registration over it (`registered` frame).
         self.install_id = install_id
         self.enroll_id = enroll_id
-        self._creds = {"agent_id": agent_id, "secret": secret,
-                       "enroll_id": enroll_id,
-                       "enroll_token": enroll_token,
-                       "install_id": install_id,
-                       "install_secret": install_secret}
+        self._creds = {"agent_id": agent_id, "enroll_id": enroll_id,
+                       "install_id": install_id}
         self._custom_connect = connect is not None
         self.connect = connect or _connect_factory(
-            ws_url, agent_id=agent_id, secret=secret,
-            enroll_id=enroll_id, enroll_token=enroll_token,
-            install_id=install_id, install_secret=install_secret)
+            ws_url, agent_id=agent_id, enroll_id=enroll_id,
+            install_id=install_id, install_secret=install_secret,
+            agent_dir=agent_dir)
         self.sleep = sleep
         self.on_registered = on_registered
         self.on_hello = on_hello
@@ -363,8 +326,7 @@ class RelayLink:
                     on_registered=self.on_registered,
                     on_hello=self.on_hello,
                     stop_after_registered=bool(
-                        self._creds.get("enroll_id")
-                        or self._creds.get("enroll_token")))
+                        self._creds.get("enroll_id")))
             except Exception as exc:
                 # WS close codes: 4401 auth, 4403 blocked, 4404 unknown
                 # agent. Same credentials/ticket will fail identically.
@@ -386,8 +348,8 @@ class RelayLink:
                          "with the new identity")
                 return reason
             if _is_terminal(reason):
-                # One-shot enroll ticket consumed/invalid, or island does
-                # not know this agent_id/secret. Looping here is the
+                # One-shot enroll consumed/invalid, or island does not
+                # know this agent/install pair. Looping here is the
                 # PENDING-forever bug: return so node re-registers and
                 # gets a fresh ticket/identity.
                 log.warning("relay terminal (%s) — re-registration needed",

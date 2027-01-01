@@ -7,7 +7,12 @@ game_record. Private conditions never leave this machine except as
 per-call MCP tool parameters.
 
 Path pinning: `send_payload(agent_url, ...)` delivers to THAT base —
-relay or direct, as `routes.RelayFirstRoute` decided. a2a-sdk's
+relay or direct, as `routes.PeerChannel` decided.
+
+Authentication follows the path (auth_transport parent): a relay base
+is an island server call (install-identity headers); a direct LAN base
+is island-CA mTLS with no headers -- the install secret never travels
+to a peer, and no OAuth is involved on either peer path. a2a-sdk's
 `create_client(url)` would instead POST to the card's first
 supportedInterfaces URL (the peer's relay default, or worse, a stale
 loopback), silently ignoring the chosen path. So the card is resolved
@@ -23,6 +28,9 @@ import httpx
 
 from . import http_client as _hc
 from . import tls as _tls
+from .auth_transport import (TARGET_PEER_DIRECT, TARGET_PEER_RELAY,
+                             AuthenticatedTransport, AuthProof,
+                             CredentialManager)
 
 
 def _secure(base: str) -> str:
@@ -35,29 +43,41 @@ def _secure(base: str) -> str:
     return _tls.require_secure_base(text, "peer A2A").rstrip("/")
 
 
-def _trust_for(base: str) -> str:
-    """Relay entry (tunnel https) = system CAs only. Direct LAN peer =
-    island CA bundle added for node-certificate verification. A public
-    non-relay address is refused outright: direct is LAN-only."""
+def _target_kind(base: str) -> str:
+    """Relay entry = island server call; LAN base = direct peer mTLS.
+
+    A public non-relay address is refused outright: direct is LAN-only.
+    """
     if "/relay/" in base:
-        return _tls.TRUST_SYSTEM
+        return TARGET_PEER_RELAY
     if not _tls.is_lan_url(base):
         raise ValueError(
             f"direct A2A is LAN-only; refusing public address {base} "
             f"(use the relay path)")
-    return _tls.TRUST_DIRECT
+    return TARGET_PEER_DIRECT
 
 
-def _async_http(base: str, timeout: float) -> httpx.AsyncClient:
-    """TLS/transport settings decided once, when this client is built.
+class _A2aHttpTransport(AuthenticatedTransport):
+    """HTTP child for A2A: builds the httpx client the proof dictates.
 
-    a2a closes the httpx client it is handed, so this is one client per A2A
-    exchange; the TLS decision (verify, CA bundle, pin, no proxy env) is
-    still fixed here and never re-decided per request.
+    a2a closes the httpx client it is handed, so this is one client per
+    A2A exchange; the auth/TLS decision (proof headers, trust scope,
+    client certificate) is fixed by the parent before this runs.
     """
-    return httpx.AsyncClient(**_hc.build_kwargs(
-        base, timeout=timeout, connect_timeout=min(10.0, timeout),
-        trust=_trust_for(base)))
+
+    def _exchange(self, proof: AuthProof, method: str, url: str, *,
+                  timeout: float = 135.0) -> httpx.AsyncClient:
+        return httpx.AsyncClient(**_hc.build_kwargs(
+            url, timeout=timeout, connect_timeout=min(10.0, timeout),
+            trust=proof.trust, client_cert=proof.client_cert,
+            headers=proof.headers))
+
+
+def _async_http(base: str, timeout: float,
+                agent_dir=None) -> httpx.AsyncClient:
+    transport = _A2aHttpTransport(CredentialManager(agent_dir))
+    return transport.request(_target_kind(base), "OPEN", base,
+                             timeout=timeout)
 
 
 def _pin_card_to_base(card: Any, base: str) -> Any:
@@ -87,14 +107,13 @@ def _pin_card_to_base(card: Any, base: str) -> Any:
     return card
 
 
-async def discover_card(agent_url: str, timeout: float = 10.0) -> dict[str, Any]:
-    """Fetch a remote agent's A2A card (dict)."""
+async def discover_card(agent_url: str, timeout: float = 10.0,
+                        agent_dir=None) -> dict[str, Any]:
+    """Fetch a remote agent's A2A card (dict), path-authenticated."""
     from google.protobuf.json_format import MessageToDict
     from a2a.client import A2ACardResolver
     base = _secure(agent_url)
-    async with httpx.AsyncClient(**_hc.build_kwargs(
-            base, timeout=timeout, connect_timeout=min(10.0, timeout),
-            trust=_trust_for(base))) as http:
+    async with _async_http(base, timeout, agent_dir=agent_dir) as http:
         card = await A2ACardResolver(http, base).get_agent_card()
     return MessageToDict(card, preserving_proto_field_name=False)
 
@@ -105,7 +124,8 @@ async def discover_card(agent_url: str, timeout: float = 10.0) -> dict[str, Any]
 # sender's own read timeout firing first and hiding the hop.
 async def send_payload(agent_url: str, payload: dict[str, Any],
                        context_id: str, timeout: float = 135.0,
-                       message_id: str | None = None) -> dict[str, Any]:
+                       message_id: str | None = None,
+                       agent_dir=None) -> dict[str, Any]:
     """POST one game event payload to the opponent's /a2a at `agent_url`.
 
     `message_id` is the A2A envelope id: pass a stable one when the
@@ -119,7 +139,7 @@ async def send_payload(agent_url: str, payload: dict[str, Any],
     base = _secure(agent_url)
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
-    http = _async_http(base, timeout)
+    http = _async_http(base, timeout, agent_dir=agent_dir)
     client = None
     try:
         card = await A2ACardResolver(http, base).get_agent_card()
@@ -151,14 +171,18 @@ async def send_payload(agent_url: str, payload: dict[str, Any],
 
 def sync_send_payload(agent_url: str, payload: dict[str, Any],
                       context_id: str, timeout: float = 135.0,
-                      message_id: str | None = None) -> dict[str, Any]:
-    """Blocking wrapper for CLI use (the `send_fn` RelayFirstRoute calls)."""
+                      message_id: str | None = None,
+                      agent_dir=None) -> dict[str, Any]:
+    """Blocking wrapper for CLI use (the `send_fn` PeerChannel calls)."""
     import asyncio
     return asyncio.run(send_payload(agent_url, payload, context_id, timeout,
-                                    message_id=message_id))
+                                    message_id=message_id,
+                                    agent_dir=agent_dir))
 
 
-def sync_discover_card(agent_url: str, timeout: float = 10.0) -> dict[str, Any]:
+def sync_discover_card(agent_url: str, timeout: float = 10.0,
+                       agent_dir=None) -> dict[str, Any]:
     """Blocking wrapper for CLI use."""
     import asyncio
-    return asyncio.run(discover_card(agent_url, timeout))
+    return asyncio.run(discover_card(agent_url, timeout,
+                                     agent_dir=agent_dir))

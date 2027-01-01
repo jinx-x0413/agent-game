@@ -5,8 +5,8 @@ acked GAME_READY from the local session store, offers are recorded
 there for the bgneg runner, and no MCP call happens on this path
 (the old node->MCP hop was the relay-502 source: auth-pair 401s and
 a 180s timeout outside island's turn cap, flattened to opaque 502).
-Auth-pair mixing is still covered for the remaining MCP calls
-(game_negotiation from the runner).
+MCP auth is the single install-identity format; agent_id is an
+identifier only (covered here and in test_auth_transport).
 """
 from __future__ import annotations
 
@@ -19,37 +19,29 @@ import types
 import pytest
 
 from agent_game_sdk import node, runs, session_store
-from agent_game_sdk.client import _headers, mcp_auth_pair
+from agent_game_sdk.client import _provider_headers, agent_id_of
 from agent_game_sdk.relay import serve_connection
 
-PROF = {"island_id": "seller-1", "island_secret": "prof-secret",
+PROF = {"island_id": "seller-1",
         "game": "meetup_coordination", "role": "seller"}
 
 
-# --- auth pair (runner -> MCP game_negotiation) ----------------------
+# --- MCP auth: install identity only, agent_id is an identifier ------
 
-def test_env_token_only_does_not_mix_with_profile_id(monkeypatch):
+def test_agent_id_is_identifier_only(monkeypatch):
     monkeypatch.setenv("AGENT_GAME_TOKEN", "env-token")
     monkeypatch.delenv("AGENT_GAME_AGENT_ID", raising=False)
-    assert mcp_auth_pair(PROF) == ("seller-1", "prof-secret")
-    h = _headers(PROF)
-    assert h["Authorization"] == "Bearer prof-secret"
-    assert h["X-Agent-Id"] == "seller-1"
+    assert agent_id_of(PROF) == "seller-1"
+    h = _provider_headers(PROF)
+    assert "Authorization" not in h and "X-Agent-Id" not in h
 
 
-def test_env_id_only_does_not_mix_with_profile_secret(monkeypatch):
-    monkeypatch.delenv("AGENT_GAME_TOKEN", raising=False)
+def test_env_agent_id_override_is_identifier_only(monkeypatch):
     monkeypatch.setenv("AGENT_GAME_AGENT_ID", "other-agent")
-    assert mcp_auth_pair(PROF) == ("seller-1", "prof-secret")
-    assert _headers(PROF)["X-Agent-Id"] == "seller-1"
-
-
-def test_complete_env_pair_wins_and_singleton_token_kept(monkeypatch):
-    monkeypatch.setenv("AGENT_GAME_TOKEN", "env-token")
-    monkeypatch.setenv("AGENT_GAME_AGENT_ID", "env-agent")
-    assert mcp_auth_pair(PROF) == ("env-agent", "env-token")
+    assert agent_id_of(PROF) == "other-agent"
+    assert agent_id_of({}) == "other-agent"
     monkeypatch.delenv("AGENT_GAME_AGENT_ID")
-    assert mcp_auth_pair({}) == ("", "env-token")
+    assert agent_id_of({}) == ""
 
 
 # --- /a2a handler via relay dispatch: local, no MCP ------------------

@@ -14,13 +14,15 @@ Contents (mode 0600 where the OS supports it)::
      "install_secret": "<random token>",
      "created_at": "<ISO-8601 UTC>"}
 
-Protocol: registration sends ``install_id`` + ``install_secret`` (and
-legacy ``instance_id`` = install_id) to island register/enroll, only
-over TLS (https/wss; plain loopback is the dev exception the rest of
-the SDK already allows). Island stores only a hash of the secret,
-binds it on first claim, and verifies it on later registrations. The
-secret never goes anywhere else: not into agent.yaml, not into
-negotiation records (island.scrub strips it), not into logs/status.
+Protocol: every SDK -> island/MCP call (register, enroll, MCP tools,
+relay socket) authenticates with the single header format
+``Authorization: Bearer <install_secret>`` + ``X-Install-Id``
+(auth_transport.py), only over TLS (https/wss; plain loopback is the
+dev exception the rest of the SDK already allows). Island stores only
+a hash of the secret, binds it on first claim, and verifies it on
+later calls. The secret never goes anywhere else: not into agent.yaml,
+not into negotiation records (island.scrub strips it), not into
+logs/status, and never to a peer (direct A2A is island-CA mTLS).
 
 Lifecycle:
   * created once at install/init (installer.py / agent.init_agent),
@@ -33,9 +35,9 @@ Lifecycle:
 
 Migration: a legacy ``instance_id.txt`` (written by older SDKs after a
 direct registration) is adopted verbatim as ``install_id`` so island
-matching for that install is preserved; only the secret is new.
-``instance_id.txt`` is kept in sync on every path (including relay
-enroll completion, which previously never wrote it) for back-compat.
+matching for that install is preserved; only the secret is new. The
+file is kept in sync locally (shared-node/sibling tooling may read it)
+but ``instance_id`` no longer travels on the wire in any form.
 """
 from __future__ import annotations
 
@@ -330,12 +332,11 @@ def reset_install_identity(path: str | Path | None = None) -> dict:
 
 
 def identity_payload(path: str | Path | None = None) -> dict:
-    """Registration fields for island register/enroll (ensures first).
+    """Registration identifier fields (ensures identity first).
 
-    ``instance_id`` mirrors ``install_id`` for back-compat with island
-    builds that only know the legacy field.
+    Only the install_id: the secret travels in the auth headers
+    (auth_transport), never in a payload, and the legacy instance_id
+    mirror is not sent any more.
     """
     ident = ensure_install_identity(path)
-    return {"install_id": ident["install_id"],
-            "install_secret": ident["install_secret"],
-            "instance_id": ident["install_id"]}
+    return {"install_id": ident["install_id"]}

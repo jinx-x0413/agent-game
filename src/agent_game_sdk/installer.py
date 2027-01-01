@@ -564,9 +564,11 @@ def install_conn(target: str, mcp_url: str) -> str:
         p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
             f.write('\n[mcp_servers.agent-game]\n'
-                    f'url = "{mcp_url}"\n'
-                    'bearer_token_env_var = "AGENT_GAME_TOKEN"\n')
-        return f"appended to {p} (+ set X-JEV-API-KEY header, AGENT_GAME_TOKEN/JEV_API_KEY env)"
+                    f'url = "{mcp_url}"\n')
+            # No bearer-token env: MCP auth is the install identity
+            # (SDK CLI) or OAuth (connector); a bare token cannot
+            # carry X-Install-Id.
+        return f"appended to {p} (auth via agent-game CLI install identity / OAuth connector)"
     if target == "opencode":
         p = _opencode_config_path()
         data = _load_opencode_config(p)
@@ -757,7 +759,8 @@ def _already_registered_ok(prof: dict, res: dict, effective_port: int,
         from .island import verify_registration as _verify
 
         verdict = _verify(_iurl(prof), prof["island_id"],
-                          prof["island_secret"], attempts=2)
+                          attempts=2,
+                          agent_dir=prof.get("dir") or None)
     except Exception as exc:  # noqa: BLE001
         verdict = {"ok": False, "status": "unverified",
                    "text": str(exc)[:200]}
@@ -1065,7 +1068,7 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
                 nm = ""  # template placeholder is not a name
             if not nm:
                 res["register"] = "skipped: set your agent nickname first (install --name <name>)"
-            elif prof.get("island_id") and prof.get("island_secret") and \
+            elif prof.get("island_id") and \
                     not _stale_relay_at_install and \
                     _already_registered_ok(prof, res, effective_port,
                                            node_port):
@@ -1148,13 +1151,14 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
                         str(prof.get("relay_base_url") or ""))
                     data = _isl.register(
                         iurl, nbase, nm, prof.get("role", "buyer"),
-                        _ident["install_id"], terms=terms,
+                        terms=terms,
                         direct_candidates=_candidates, relay_first=True,
+                        agent_dir=adir,
                         install_id=_ident["install_id"],
                         install_secret=_ident["install_secret"])
                     from .agent import save_identity as _save
                     from .agent import persist_relay_ticket as _ticket
-                    _save(None, data["agent_id"], data["secret"])
+                    _save(None, data["agent_id"])
                     from .install_identity import persist_instance_id as _piid
                     _piid(adir, _ident["install_id"])
                     relay_block = data.get("relay") or {}
@@ -1202,7 +1206,7 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
                                 f" [node restart FAILED (relay/island "
                                 f"changed): {_e_rs}]")
                     _verdict = _isl.verify_registration(
-                        iurl, data["agent_id"], data["secret"])
+                        iurl, data["agent_id"], agent_dir=adir)
                     if _verdict.get("ok"):
                         res["register"] += (f"registered as {nm}: "
                                             f"{data['agent_id']} "
@@ -1240,7 +1244,7 @@ def _install_impl(target: str = "", mcp_url: str = "", name: str = "",
                     from .agent import island_url as _iurl2
                     _verdict = _isl.verify_registration(
                         _iurl2(_prof2), _prof2["island_id"],
-                        _prof2["island_secret"])
+                        agent_dir=_prof2.get("dir") or None)
                     if _verdict.get("ok"):
                         res["register"] = (f"registered via relay: "
                                            f"{_prof2['island_id']} "

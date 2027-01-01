@@ -1,33 +1,24 @@
-"""Relay-first A2A path management for one negotiation session.
+"""PeerChannel: A2A path decision for one negotiation session.
 
-Design (relay-first, direct as an opportunistic upgrade):
+Route rule (auth is decided with the route, in auth_transport.py):
 
-  * A session STARTS over the island relay. The relay path is the
-    guaranteed one: the peer keeps an outbound wss open to island, so it
-    is reachable without a public address, port forwarding, or a
-    publicly valid certificate.
-  * In parallel (background thread, never blocking the first message) a
-    cheap direct probe runs against the peer's LAN candidates only
-    (private/link-local/overlay/local names, 300-800ms). Public-IP or
-    public-FQDN direct candidates are dropped, never probed: relay is
-    the canonical path for anything off-LAN.
-  * If the probe succeeds, later messages UPGRADE to the direct path.
-    Only the message path switches: the negotiation session (context id,
-    engine state) and the relay connection both stay alive. The relay
-    remains the fallback for the whole session.
-  * If a direct send fails for any reason, the SAME message is retried
-    once via relay (same A2A message_id, so a peer that actually
-    received the direct copy can dedup) and the session continues on
-    relay. No message is lost to a path switch, and a direct failure
-    never kills the session.
-  * Symmetrically, if a relay send fails while a probed direct path is
-    available, the message is retried once via direct.
+  * Direct candidates are LAN addresses only. A candidate that answers
+    the card probe over island-CA mTLS (mutual: peer cert verified
+    against the island CA, our node cert presented) IS the
+    same-network path -- messages go direct first.
+  * Direct probe/send failure (unreachable, CA verification failure,
+    no node certificate) falls back to the island relay with the same
+    A2A message_id, so a copy that landed before its reply was lost is
+    deduped by the peer. The session continues on relay; a direct
+    failure never kills it.
+  * No direct candidate (different network) means relay only: island
+    is the trusted intermediary, install-identity auth, no CA check.
+    Public-IP/FQDN direct candidates are dropped, never probed.
 
-This module is the session object (`RelayFirstRoute`) plus the pure
-helpers around it (address classification, probing). The actual A2A
-send is injected by the caller (`send_fn`), which keeps this testable
-and transport-agnostic. `choose()` is kept for compatibility but now
-answers relay-first: it never blocks on a probe.
+`PeerChannel` is the session object; `RelayFirstRoute` remains as a
+legacy import alias. The actual A2A send is injected (`send_fn`),
+which keeps this testable and transport-agnostic. `choose()` answers
+the same decision without probing.
 """
 from __future__ import annotations
 
@@ -184,12 +175,15 @@ def save_cache(data: dict, path: Path | None = None) -> None:
 
 
 def probe_direct(base_url: str,
-                 timeout: float = PROBE_TIMEOUT_S) -> tuple[bool, str]:
-    """One short GET of the peer's card. Never raises; returns (ok, detail).
+                 timeout: float = PROBE_TIMEOUT_S,
+                 agent_dir=None) -> tuple[bool, str]:
+    """One short mTLS GET of the peer's card. Never raises.
 
-    The timeout is clamped to the cheap-probe budget (300-800ms): a
-    candidate that cannot answer a card fetch that fast is not an
-    upgrade, it is a stall.
+    Mutual island-CA verification: the peer's certificate must verify
+    against the island CA bundle and our node certificate is presented
+    for the peer to verify. No node certificate -> not a direct path
+    (relay fallback), never a plaintext/unverified probe. The timeout
+    is clamped to the cheap-probe budget (300-800ms).
     """
     base = _clean(base_url)
     if not base:
@@ -203,9 +197,14 @@ def probe_direct(base_url: str,
         _tls.require_secure_base(base, "peer direct")
     except _tls.TlsError as exc:
         return False, f"insecure: {exc}"
+    from .auth_transport import CredentialManager
+
+    pair = CredentialManager(agent_dir).node_cert_pair()
+    if pair is None:
+        return False, "no island-CA node certificate for mTLS direct"
     try:
         c = _hc.sync_client(base, timeout=budget, connect_timeout=budget,
-                            trust=_tls.TRUST_DIRECT)
+                            trust=_tls.TRUST_DIRECT, client_cert=pair)
         r = c.get(base + CARD_PATH, timeout=budget)
     except _tls.TlsError as exc:
         return False, f"tls: {exc}"
@@ -222,48 +221,49 @@ def probe_direct(base_url: str,
     return True, "card ok"
 
 
-class RelayFirstRoute:
-    """One negotiation session's message path: relay first, upgrade later.
+class PeerChannel:
+    """One session's peer path: same-network direct, else relay.
 
     The session identity (context_id) is fixed by the caller and never
-    changes across path switches. `send()` delivers one payload through
-    the current path, upgrading/falling back as described in the module
-    docstring, and returns the peer reply. `last_path` / `history`
-    record what actually carried each message.
+    changes across path switches. `send()` probes direct candidates
+    once (bounded, mTLS card fetch), delivers direct when the probe
+    proved the same-network path, and retries the same message over
+    relay on any direct failure. `last_path` / `history` record what
+    actually carried each message.
     """
 
     def __init__(self, relay_base_url: str = "",
                  direct_candidates: list[str] | tuple[str, ...] | None = None,
                  *, probe: ProbeFn | None = None,
                  probe_timeout: float = PROBE_TIMEOUT_S,
-                 emit: Callable[[str], None] | None = None) -> None:
+                 emit: Callable[[str], None] | None = None,
+                 agent_dir=None) -> None:
         self.relay_base_url = _clean(relay_base_url)
         self.direct_candidates = [u for u in
                                   (_clean(c) for c in
                                    (direct_candidates or []))
                                   if u and not _relay_shaped(u)
                                   and _tls.is_lan_url(u)]
-        # Dedup, keep order; never probe the relay address as "direct".
         seen: set[str] = set()
         self.direct_candidates = [u for u in self.direct_candidates
                                   if not (u in seen or seen.add(u))
                                   and u != self.relay_base_url]
-        self._probe = probe or probe_direct
+        self.agent_dir = agent_dir
+        self._probe = probe or (
+            lambda url, timeout: probe_direct(url, timeout,
+                                              agent_dir=agent_dir))
         self.probe_timeout = clamp_probe_timeout(probe_timeout)
         self._emit = emit or (lambda _msg: None)
         self._lock = threading.Lock()
-        self._probe_thread: threading.Thread | None = None
-        self.probe_state = "idle"  # idle|running|ok|failed|skipped
+        self.probe_state = "idle"  # idle|ok|failed|skipped
         self.probe_detail = ""
-        self.direct_base_url = ""       # probed-good direct path, if any
+        self.direct_base_url = ""       # probe-proven direct path
         self._direct_dead = False       # a direct send failed: stop trying
-        # Starting path: relay whenever island gave one. Direct-only is
-        # the legacy/no-relay case and still works (probe not needed).
-        if self.relay_base_url:
-            self.current_path = "relay"
-        elif self.direct_candidates:
+        if self.direct_candidates:
+            # Pending the probe: same-network direct is tried first.
             self.current_path = "direct"
-            self.direct_base_url = self.direct_candidates[0]
+        elif self.relay_base_url:
+            self.current_path = "relay"
         else:
             self.current_path = "none"
         self.last_path = ""
@@ -271,35 +271,32 @@ class RelayFirstRoute:
         self.history: list[dict[str, Any]] = []
 
     @classmethod
-    def from_source(cls, source: dict | None, **kwargs: Any) -> "RelayFirstRoute":
+    def from_source(cls, source: dict | None, **kwargs: Any) -> "PeerChannel":
         addrs = peer_addresses(source)
         return cls(addrs["relay_base_url"], addrs["direct_candidates"],
                    **kwargs)
 
-    # -- probe / upgrade -------------------------------------------------
+    # -- probe / route decision ------------------------------------------
     def start_probe(self) -> bool:
-        """Kick the background direct probe. Returns True if started.
+        """Probe direct candidates now (bounded). True if a probe ran.
 
-        Never blocks the caller: the first message goes out over relay
-        while this runs. No probe when there is nothing to upgrade to
-        (no relay to start from, or no direct candidates).
+        Kept under the old name for callers; the probe is synchronous
+        because the route decision -- direct first on the same network,
+        relay otherwise -- must be made before the first message.
         """
-        with self._lock:
-            if self.probe_state in ("running", "ok", "failed"):
-                return False
-            if not self.relay_base_url or not self.direct_candidates \
-                    or self._direct_dead:
-                self.probe_state = "skipped"
-                return False
-            self.probe_state = "running"
-            thread = threading.Thread(target=self._run_probe,
-                                      name="a2a-direct-probe", daemon=True)
-            self._probe_thread = thread
-        thread.start()
-        return True
+        return self._ensure_probe()
 
-    def _run_probe(self) -> None:
-        for candidate in self.direct_candidates:
+    def _ensure_probe(self) -> bool:
+        with self._lock:
+            if self.probe_state in ("ok", "failed"):
+                return False
+            if not self.direct_candidates or self._direct_dead:
+                self.probe_state = "skipped"
+                if self.relay_base_url:
+                    self.current_path = "relay"
+                return False
+            candidates = list(self.direct_candidates)
+        for candidate in candidates:
             try:
                 ok, detail = self._probe(candidate, self.probe_timeout)
             except Exception as exc:  # probe must never take the session down
@@ -309,28 +306,39 @@ class RelayFirstRoute:
                     self.direct_base_url = candidate
                     self.probe_state = "ok"
                     self.probe_detail = detail
-                self._emit(f"[route] direct probe ok ({candidate}) — "
-                           f"upgrading message path, relay stays as fallback")
-                return
+                    self.current_path = "direct"
+                self._emit(f"[route] same-network direct verified "
+                           f"({candidate}) — direct first, relay is "
+                           f"the fallback")
+                return True
             self.probe_detail = detail
         with self._lock:
             self.probe_state = "failed"
+            if self.relay_base_url:
+                self.current_path = "relay"
+            elif candidates:
+                # Direct-only legacy case: still attempt the candidate;
+                # the send itself is the final verification.
+                self.direct_base_url = candidates[0]
+                self.current_path = "direct"
         self._emit(f"[route] direct probe failed ({self.probe_detail}) — "
-                   f"staying on relay")
+                   f"{'relay path' if self.relay_base_url else 'direct-only attempt'}")
+        return True
 
     def wait_probe(self, timeout: float | None = None) -> str:
-        """Wait for the background probe (tests / explicit sync points)."""
-        thread = self._probe_thread
-        if thread is not None:
-            thread.join(timeout)
+        """Probe is synchronous; this just reports its state."""
+        if self.probe_state == "idle":
+            self._ensure_probe()
         return self.probe_state
 
-    def _maybe_upgrade(self) -> None:
-        with self._lock:
-            if self.current_path == "relay" and self.direct_base_url \
-                    and not self._direct_dead:
-                self.current_path = "direct"
-                self.switches += 1
+    def choose_route(self) -> str:
+        """direct | relay | none, after the bounded direct probe."""
+        self._ensure_probe()
+        if self.direct_base_url and not self._direct_dead:
+            return "direct"
+        if self.relay_base_url:
+            return "relay"
+        return "direct" if self.direct_candidates else "none"
 
     def _fall_back_to_relay(self, reason: str) -> bool:
         with self._lock:
@@ -345,32 +353,33 @@ class RelayFirstRoute:
 
     # -- send -------------------------------------------------------------
     def _url_for(self, path: str) -> str:
-        return self.relay_base_url if path == "relay" else self.direct_base_url
+        if path == "relay":
+            return self.relay_base_url
+        return self.direct_base_url or (
+            self.direct_candidates[0] if self.direct_candidates else "")
 
     def send(self, payload: dict, context_id: str, send_fn: SendFn,
              *, timeout: float = 135.0,
              message_id: str | None = None) -> dict:
         """Deliver one payload; retry the same message on the other path.
 
-        `send_fn(url, payload, context_id, timeout=..., message_id=...)`
-        performs one A2A exchange. The message_id is stable across the
-        retry so the peer can dedup a copy that actually landed before
-        its response was lost. Raises only when every available path
-        failed (or no path exists at all).
+        Same network (probe-proven direct) -> direct first, relay on
+        failure. Different network / probe failure -> relay first.
+        The message_id is stable across the retry so the peer can
+        dedup a copy that landed before its response was lost. Raises
+        only when every available path failed (or no path exists).
         """
-        if self.current_path == "none":
+        if not self.relay_base_url and not self.direct_candidates:
             raise RuntimeError(
                 "no A2A path to peer: island gave neither a relay "
                 "address nor a direct candidate (re-match needed)")
-        self.start_probe()
-        self._maybe_upgrade()
-        mid = message_id or str(uuid.uuid4())
-        first = self.current_path
+        first = self.choose_route()
         order = [first]
-        other = "direct" if first == "relay" else "relay"
+        other = "relay" if first == "direct" else "direct"
         if self._url_for(other) and not (other == "direct"
                                          and self._direct_dead):
             order.append(other)
+        mid = message_id or str(uuid.uuid4())
         errors: dict[str, str] = {}
         for attempt, path in enumerate(order):
             url = self._url_for(path)
@@ -384,14 +393,14 @@ class RelayFirstRoute:
                                      "error": errors[path]})
                 if path == "direct":
                     self._fall_back_to_relay(errors[path])
-                elif path == "relay" and self.direct_base_url \
+                elif path == "relay" and self._url_for("direct") \
                         and not self._direct_dead:
                     with self._lock:
                         if self.current_path != "direct":
                             self.current_path = "direct"
                             self.switches += 1
                     self._emit(f"[route] relay failed ({errors[path]}) — "
-                               f"retrying via probed direct path")
+                               f"retrying via direct path")
                 continue
             self.last_path = path
             with self._lock:
@@ -419,21 +428,23 @@ class RelayFirstRoute:
         }
 
 
+# Legacy import name; the route rule is PeerChannel's (direct first on
+# the same network, relay otherwise/fallback).
+RelayFirstRoute = PeerChannel
+
+
 def choose(direct: str, relay: str, mode: str = "auto", *,
            cache: dict | None = None, ttl_s: int = CACHE_TTL_S,
            probe: ProbeFn | None = None,
            timeout: float = PROBE_TIMEOUT_S,
            now: float | None = None) -> dict:
-    """Starting path for one negotiation (relay-first; never probes inline).
+    """Starting path for one negotiation (PeerChannel's rule, no probe).
 
-    Kept for compatibility with the old direct-first API. In `auto`
-    mode the answer is the relay address whenever one exists, with the
-    direct address returned as a candidate for the background probe —
-    the session starts immediately instead of waiting on a probe, and
-    `RelayFirstRoute` owns upgrade/fallback from there. The old 24h
-    path cache is gone: pinning a path across sessions is exactly what
-    relay-first replaces (`cache`/`ttl_s`/`probe`/`now` are accepted
-    and ignored).
+    `auto`: a LAN direct candidate means same-network direct is tried
+    first (the probe at send time verifies mTLS; failure falls back to
+    relay). No candidate means a different network: relay only. A
+    public direct address is dropped -- relay is canonical off-LAN.
+    (`cache`/`ttl_s`/`probe`/`now` accepted for old callers, ignored.)
     """
     mode = (mode or "auto").strip().lower()
     if mode not in ("auto", "direct", "relay"):
@@ -444,17 +455,7 @@ def choose(direct: str, relay: str, mode: str = "auto", *,
         relay, direct = direct, ""
     if direct and not _tls.is_lan_url(direct):
         direct = ""  # public direct is never used; relay is canonical
-    if mode == "direct":
-        if not direct:
-            return {"path": "none", "base_url": "", "probed": False,
-                    "cached": False, "reason": "no direct address from island",
-                    "error": "direct_unavailable",
-                    "direct_candidates": [], "relay_base_url": relay}
-        return {"path": "direct", "base_url": direct, "probed": False,
-                "cached": False, "reason": "forced by --path direct",
-                "error": "", "direct_candidates": [direct],
-                "relay_base_url": relay}
-    if mode == "relay" or relay:
+    if mode == "relay":
         if not relay:
             return {"path": "none", "base_url": "", "probed": False,
                     "cached": False,
@@ -463,19 +464,29 @@ def choose(direct: str, relay: str, mode: str = "auto", *,
                     "direct_candidates": [direct] if direct else [],
                     "relay_base_url": ""}
         return {"path": "relay", "base_url": relay, "probed": False,
-                "cached": False,
-                "reason": ("forced by --path relay" if mode == "relay"
-                           else "relay-first: session starts on relay, "
-                                "direct probe runs in background"),
+                "cached": False, "reason": "forced by --path relay",
                 "error": "",
                 "direct_candidates": [direct] if direct else [],
                 "relay_base_url": relay}
     if direct:
         return {"path": "direct", "base_url": direct, "probed": False,
                 "cached": False,
-                "reason": "no relay address from island — direct only",
+                "reason": ("forced by --path direct" if mode == "direct"
+                           else "same-network candidate: direct first "
+                                "(mTLS probe at send), relay fallback"),
                 "error": "", "direct_candidates": [direct],
-                "relay_base_url": ""}
+                "relay_base_url": relay}
+    if mode == "direct":
+        return {"path": "none", "base_url": "", "probed": False,
+                "cached": False, "reason": "no direct address from island",
+                "error": "direct_unavailable",
+                "direct_candidates": [], "relay_base_url": relay}
+    if relay:
+        return {"path": "relay", "base_url": relay, "probed": False,
+                "cached": False,
+                "reason": "no same-network candidate — relay path",
+                "error": "", "direct_candidates": [],
+                "relay_base_url": relay}
     return {"path": "none", "base_url": "", "probed": False,
             "cached": False,
             "reason": ("릴레이 주소도 직접 주소도 없습니다 — 이 매치는 "

@@ -9,7 +9,9 @@ Flow (relay-first):
   2. the node opens an outbound wss to island; that connection is the
      reachability path (no public address / port forwarding / SAN),
      island verifies the card over it -> creds saved to agent/identity.json
-  3. every MCP call carries island_id/island_secret (Authorization + X-Agent-Id)
+  3. every island/MCP call carries the install identity only
+     (Authorization: Bearer <install_secret> + X-Install-Id, assembled
+     in auth_transport.py); agent_id is an identifier, never a credential
 
 Record reporting (island stores the exchanged proposals):
   POST /api/v1/matches/{match_id}/turns       one per exchanged turn
@@ -22,11 +24,11 @@ from __future__ import annotations
 
 import json
 import time
-import uuid
 from typing import Any
 
 from . import http_client as _hc
 from . import tls as _tls
+from .auth_transport import TARGET_SERVER, CredentialManager, HttpTransport
 
 # Keys that must never travel with a negotiation record (any depth).
 FORBIDDEN_KEYS = {
@@ -45,16 +47,24 @@ class RegisterNeedsRelay(RuntimeError):
         super().__init__(detail)
 
 
-def _post_ca(island_url: str, url: str, *, timeout: float, **kw):
-    """POST with one CA-refresh retry on cert-verify failure.
+def _transport(agent_dir=None, install_id: str = "",
+               install_secret: str = "") -> HttpTransport:
+    return HttpTransport(CredentialManager(
+        agent_dir, install_id=install_id, install_secret=install_secret))
 
-    Island CA rotates on redeploy; the pinned bundle going stale must
-    self-heal (system-CA-verified /ca.pem fetch + atomic replace +
-    retry once), not fail every call until a human reinstalls.
+
+def _request(island_url: str, method: str, path: str, *, timeout: float,
+             agent_dir=None, install_id: str = "",
+             install_secret: str = "", **kw):
+    """One authenticated island call (install identity, parent-enforced).
+
+    Server trust is system-CA only (tunnel entry); the island CA bundle
+    is for direct peer mTLS and never widens trust here.
     """
-    return _hc.with_ca_refresh(
-        island_url, lambda c: c.post(url, timeout=timeout, **kw),
-        timeout=timeout, ca_base_url=island_url)
+    url = island_url.rstrip("/") + path
+    return _transport(agent_dir, install_id, install_secret).request(
+        TARGET_SERVER, method, url, timeout=timeout,
+        ca_base_url=island_url, **kw)
 
 
 def _trim_base(mcp_url: str) -> str:
@@ -65,12 +75,13 @@ def _trim_base(mcp_url: str) -> str:
 
 
 def register(island_url: str, base_url: str, name: str, role: str,
-             instance_id: str = "", timeout: float = 15.0,
+             timeout: float = 15.0,
              terms: dict | None = None,
              direct_candidates: list[str] | None = None,
              relay_first: bool = True,
-             install_id: str = "", install_secret: str = "") -> dict:
-    """Register THIS user on island. Returns server payload (agent_id/secret).
+             install_id: str = "", install_secret: str = "",
+             agent_dir=None) -> dict:
+    """Register THIS user on island. Returns server payload (agent_id).
 
     Relay-first (default): registration completes over the outbound
     relay wss the node opens to island — that open connection IS the
@@ -82,14 +93,13 @@ def register(island_url: str, base_url: str, name: str, role: str,
     raises RegisterNeedsRelay and the caller finishes registration by
     opening the relay socket with the ticket (see relay.py / node.py).
 
-    Stable install identity (install_identity.py): callers pass the
-    persisted install_id/install_secret so island binds the secret
-    hash on first claim and verifies it later, recognising the same
-    install across name/role/IP changes and updates. Legacy
-    instance_id always mirrors install_id. The secret travels only in
-    this payload (TLS island, or loopback dev) and in the relay enroll
-    connect headers — never in negotiation records. A secret is only
-    sent when the caller supplies the persisted one; inventing an
+    Stable install identity (install_identity.py): the persisted
+    install_id/install_secret travel as the single auth header format
+    (Bearer + X-Install-Id) so island binds the secret hash on first
+    claim and verifies it later, recognising the same install across
+    name/role/IP changes and updates. The secret never travels in the
+    body or in negotiation records. Without an explicit pair the
+    shared install_identity.json is ensured -- inventing an
     unpersisted secret here would bind island to a value nobody kept.
     """
     island_url = _tls.require_secure_base(island_url, "island")
@@ -101,9 +111,10 @@ def register(island_url: str, base_url: str, name: str, role: str,
             # http); an unreachable-but-well-formed candidate is fine.
             candidates.append(
                 _tls.require_secure_base(text, "card").rstrip("/"))
-    # Stable install identity; legacy instance_id mirrors install_id.
-    resolved_install_id = (install_id or instance_id
-                           or f"inst_{uuid.uuid4().hex}")
+    creds = CredentialManager(agent_dir, install_id=install_id,
+                              install_secret=install_secret)
+    resolved_install_id = str(
+        creds.install_identity().get("install_id") or "")
     payload: dict[str, Any] = {
         "base_url": candidates[0] if candidates else "",
         "direct_base_url": candidates[0] if candidates else "",
@@ -114,17 +125,15 @@ def register(island_url: str, base_url: str, name: str, role: str,
         "name": name,
         "role": role,
         "install_id": resolved_install_id,
-        "instance_id": resolved_install_id,
     }
-    if install_secret:
-        payload["install_secret"] = install_secret
     if terms:
         # island ignores unknown fields today; the consent trail is ours.
         payload["terms_version"] = str(terms.get("terms_version") or "")
         payload["accepted_at"] = str(terms.get("accepted_at") or "")
-    r = _post_ca(island_url,
-                 island_url.rstrip("/") + "/api/v1/agents/register",
-                 timeout=timeout, json=payload)
+    r = HttpTransport(creds).request(
+        TARGET_SERVER, "POST",
+        island_url.rstrip("/") + "/api/v1/agents/register",
+        timeout=timeout, ca_base_url=island_url, json=payload)
     if r.status_code == 502:
         try:
             body = r.json()
@@ -136,8 +145,7 @@ def register(island_url: str, base_url: str, name: str, role: str,
     data = r.json()
     if not data.get("ok"):
         relay = data.get("relay") or {}
-        if relay.get("ws_url") or relay.get("enroll_id") \
-                or relay.get("enroll_token"):
+        if relay.get("ws_url") or relay.get("enroll_id"):
             # Enroll-ticket registration: identity arrives over the
             # relay socket once the node opens it.
             raise RegisterNeedsRelay(
@@ -146,11 +154,13 @@ def register(island_url: str, base_url: str, name: str, role: str,
     return data
 
 
-def login(island_url: str, agent_id: str, secret: str, timeout: float = 15.0) -> dict:
+def login(island_url: str, agent_id: str, timeout: float = 15.0,
+          agent_dir=None) -> dict:
+    """Presence + install-identity check; agent_id is the identifier."""
     island_url = _tls.require_secure_base(island_url, "island")
-    r = _post_ca(island_url, island_url.rstrip("/") + "/api/v1/agents/login",
-                 timeout=timeout,
-                 json={"agent_id": agent_id, "secret": secret})
+    r = _request(island_url, "POST", "/api/v1/agents/login",
+                 timeout=timeout, agent_dir=agent_dir,
+                 json={"agent_id": agent_id})
     r.raise_for_status()
     return r.json()
 
@@ -174,21 +184,21 @@ def health(island_url: str, timeout: float = 5.0) -> dict:
         return {}
 
 
-def verify_registration(island_url: str, agent_id: str, secret: str,
+def verify_registration(island_url: str, agent_id: str,
                         timeout: float = 10.0, attempts: int = 3,
-                        sleep=None) -> dict:
+                        sleep=None, agent_dir=None) -> dict:
     """Prove island still knows this agent AFTER register reported ok.
 
     Register success used to be taken on faith: when island restarts
     and loses its DB (agents_total 0, CA rotated), the freshly issued
     identity is unknown seconds later and MCP 401s while the CLI had
-    printed "registered". Heartbeat (Bearer secret) is the proof;
-    login is the fallback when heartbeat 404s (endpoint vs agent).
+    printed "registered". Heartbeat (install-identity headers) is the
+    proof; login is the fallback when heartbeat 404s (endpoint vs agent).
 
     Returns {ok, status: verified|state_loss|unverified, http_status,
     detail, text}. state_loss = island answered 401/403/404 for this
-    agent_id/secret: island state was lost/reset or the secret was
-    rotated — re-register, do not trust the identity. unverified =
+    agent/install pair: island state was lost/reset or the binding
+    moved — re-register, do not trust the identity. unverified =
     island unreachable/other error: NOT a success either.
     """
     import time as _time
@@ -202,10 +212,9 @@ def verify_registration(island_url: str, agent_id: str, secret: str,
         if attempt:
             sleep(1.0)
         try:
-            r = _post_ca(island_url,
-                         f"{base}/api/v1/agents/{agent_id}/heartbeat",
-                         timeout=timeout, json={},
-                         headers={"Authorization": f"Bearer {secret}"})
+            r = _request(island_url, "POST",
+                         f"/api/v1/agents/{agent_id}/heartbeat",
+                         timeout=timeout, agent_dir=agent_dir, json={})
         except Exception as exc:  # noqa: BLE001 - classified below
             last_status, last_detail = 0, f"{type(exc).__name__}: {exc}"[:200]
             continue
@@ -230,10 +239,9 @@ def verify_registration(island_url: str, agent_id: str, secret: str,
             # Agent unknown OR heartbeat route missing on an old
             # island: login distinguishes them.
             try:
-                r2 = _post_ca(island_url, f"{base}/api/v1/agents/login",
-                              timeout=timeout,
-                              json={"agent_id": agent_id,
-                                    "secret": secret})
+                r2 = _request(island_url, "POST", "/api/v1/agents/login",
+                              timeout=timeout, agent_dir=agent_dir,
+                              json={"agent_id": agent_id})
             except Exception as exc:  # noqa: BLE001
                 last_detail = f"{type(exc).__name__}: {exc}"[:200]
                 continue
@@ -261,7 +269,7 @@ def verify_registration(island_url: str, agent_id: str, secret: str,
                          f"agent {agent_id} (HTTP {last_status}"
                          f"{': ' + last_detail if last_detail else ''}) — "
                          "island likely restarted and lost its agent DB "
-                         "(or the secret was rotated). The identity on "
+                         "(or the install binding moved). The identity on "
                          "disk is NOT valid; re-register once island is "
                          "stable.")}
     return {"ok": False, "status": "unverified",
@@ -274,13 +282,16 @@ def verify_registration(island_url: str, agent_id: str, secret: str,
 
 
 def _match_action(island_url: str, match_id: str, action: str,
-                  timeout: float = 15.0) -> dict:
+                  timeout: float = 15.0, agent_dir=None,
+                  agent_id: str = "") -> dict:
     """POST /matches/{id}/{complete|release}. Best-effort lifecycle hygiene:
     never raises — a local stop must not fail because island is unreachable."""
     try:
         island_url = _tls.require_secure_base(island_url, "island")
-        c = _hc.sync_client(island_url, timeout=timeout)
-        r = c.post(island_url.rstrip("/") + f"/api/v1/matches/{match_id}/{action}")
+        r = _request(island_url, "POST",
+                     f"/api/v1/matches/{match_id}/{action}",
+                     timeout=timeout, agent_dir=agent_dir,
+                     json={"agent_id": agent_id} if agent_id else {})
         r.raise_for_status()
         try:
             body = r.json()
@@ -293,16 +304,21 @@ def _match_action(island_url: str, match_id: str, action: str,
                 "error": str(e)[:200]}
 
 
-def complete_match(island_url: str, match_id: str, timeout: float = 15.0) -> dict:
-    return _match_action(island_url, match_id, "complete", timeout)
+def complete_match(island_url: str, match_id: str, timeout: float = 15.0,
+                   agent_dir=None, agent_id: str = "") -> dict:
+    return _match_action(island_url, match_id, "complete", timeout,
+                         agent_dir=agent_dir, agent_id=agent_id)
 
 
-def release_match(island_url: str, match_id: str, timeout: float = 15.0) -> dict:
-    return _match_action(island_url, match_id, "release", timeout)
+def release_match(island_url: str, match_id: str, timeout: float = 15.0,
+                  agent_dir=None, agent_id: str = "") -> dict:
+    return _match_action(island_url, match_id, "release", timeout,
+                         agent_dir=agent_dir, agent_id=agent_id)
 
 
 def abort_match(island_url: str, match_id: str, agent_id: str = "",
-                reason: str = "", timeout: float = 3.0) -> dict:
+                reason: str = "", timeout: float = 3.0,
+                agent_dir=None) -> dict:
     """Tell island a match stopped abnormally (Ctrl+C / SIGINT / peer gone).
 
     NOT a completion: island marks the match aborted (no deal recorded, both
@@ -311,9 +327,11 @@ def abort_match(island_url: str, match_id: str, agent_id: str = "",
     """
     try:
         island_url = _tls.require_secure_base(island_url, "island")
-        c = _hc.sync_client(island_url, timeout=timeout)
-        r = c.post(island_url.rstrip("/") + f"/api/v1/matches/{match_id}/abort",
-                   json={"agent_id": agent_id or "", "reason": (reason or "")[:200]})
+        r = _request(island_url, "POST",
+                     f"/api/v1/matches/{match_id}/abort",
+                     timeout=timeout, agent_dir=agent_dir,
+                     json={"agent_id": agent_id or "",
+                           "reason": (reason or "")[:200]})
         r.raise_for_status()
         try:
             body = r.json()
@@ -326,13 +344,12 @@ def abort_match(island_url: str, match_id: str, agent_id: str = "",
                 "error": str(e)[:200]}
 
 
-def leave_queue(island_url: str, ticket_id: str, agent_id: str, secret: str,
-                timeout: float = 15.0) -> dict:
+def leave_queue(island_url: str, ticket_id: str, agent_id: str,
+                timeout: float = 15.0, agent_dir=None) -> dict:
     island_url = _tls.require_secure_base(island_url, "island")
-    c = _hc.sync_client(island_url, timeout=timeout)
-    r = c.delete(island_url.rstrip("/") + f"/api/v1/queue/{ticket_id}",
-                 params={"agent_id": agent_id},
-                 headers={"Authorization": f"Bearer {secret}"})
+    r = _request(island_url, "DELETE", f"/api/v1/queue/{ticket_id}",
+                 timeout=timeout, agent_dir=agent_dir,
+                 params={"agent_id": agent_id})
     r.raise_for_status()
     try:
         return r.json()
@@ -340,12 +357,12 @@ def leave_queue(island_url: str, ticket_id: str, agent_id: str, secret: str,
         return {"ok": True, "ticket_id": ticket_id}
 
 
-def heartbeat(island_url: str, agent_id: str, secret: str, timeout: float = 10.0) -> dict:
+def heartbeat(island_url: str, agent_id: str, timeout: float = 10.0,
+              agent_dir=None) -> dict:
     island_url = _tls.require_secure_base(island_url, "island")
-    r = _post_ca(island_url,
-                 island_url.rstrip("/") + f"/api/v1/agents/{agent_id}/heartbeat",
-                 timeout=timeout, json={},
-                 headers={"Authorization": f"Bearer {secret}"})
+    r = _request(island_url, "POST",
+                 f"/api/v1/agents/{agent_id}/heartbeat",
+                 timeout=timeout, agent_dir=agent_dir, json={})
     r.raise_for_status()
     return r.json()
 
@@ -400,17 +417,16 @@ SEND_FIELDS = {k: k for k in TURN_FIELDS}
 
 
 def _post(island_url: str, path: str, payload: dict, agent_id: str,
-          secret: str, *, timeout: float = 5.0, retries: int = 2) -> dict:
+          *, timeout: float = 5.0, retries: int = 2,
+          agent_dir=None) -> dict:
     island_url = _tls.require_secure_base(island_url, "island")
-    url = island_url.rstrip("/") + path
-    headers = {"X-Agent-Id": agent_id or ""}
-    if secret:
-        headers["Authorization"] = f"Bearer {secret}"
+    if agent_id and "agent_id" not in payload:
+        payload = {**payload, "agent_id": agent_id}
     last = ""
     for attempt in range(max(0, retries) + 1):
         try:
-            r = _post_ca(island_url, url, timeout=timeout, json=payload,
-                         headers=headers)
+            r = _request(island_url, "POST", path, timeout=timeout,
+                         agent_dir=agent_dir, json=payload)
         except Exception as exc:
             last = f"network:{type(exc).__name__}: {exc}"[:200]
         else:
@@ -435,7 +451,8 @@ def _post(island_url: str, path: str, payload: dict, agent_id: str,
 
 
 def post_turn(island_url: str, match_id: str, record: dict, agent_id: str,
-              secret: str, *, timeout: float = 5.0, retries: int = 2) -> dict:
+              *, timeout: float = 5.0, retries: int = 2,
+              agent_dir=None) -> dict:
     """Report ONE exchanged turn. A retry re-sends the same seq (idempotent)."""
     keep = {k: record[k] for k in SEND_FIELDS if k in record}
     keep.pop("prev_hash", None)
@@ -446,12 +463,14 @@ def post_turn(island_url: str, match_id: str, record: dict, agent_id: str,
         return {"ok": False, "terminal": True,
                 "error": "turn record needs seq and kind"}
     return _post(island_url, f"/api/v1/matches/{match_id}/turns", keep,
-                 agent_id, secret, timeout=timeout, retries=retries)
+                 agent_id, timeout=timeout, retries=retries,
+                 agent_dir=agent_dir)
 
 
 def post_agreement(island_url: str, match_id: str, status: str,
                    final_terms: dict | None, reason: str, agent_id: str,
-                   secret: str, *, timeout: float = 5.0, retries: int = 2) -> dict:
+                   *, timeout: float = 5.0, retries: int = 2,
+                   agent_dir=None) -> dict:
     allowed = {"agreed", "rejected", "withdrawn", "expired"}
     st = (status or "").strip().lower()
     if st not in allowed:
@@ -459,14 +478,16 @@ def post_agreement(island_url: str, match_id: str, status: str,
     payload = {"status": st, "final_terms": scrub(final_terms or {}),
                "reason": str(reason or "")[:500]}
     return _post(island_url, f"/api/v1/matches/{match_id}/agreement",
-                 payload, agent_id, secret, timeout=timeout, retries=retries)
+                 payload, agent_id, timeout=timeout, retries=retries,
+                 agent_dir=agent_dir)
 
 
-def ledger(island_url: str, match_id: str, timeout: float = 10.0) -> dict:
-    """Stored record (no auth, island contract)."""
+def ledger(island_url: str, match_id: str, timeout: float = 10.0,
+           agent_dir=None) -> dict:
+    """Stored record (install-identity auth, like every island call)."""
     island_url = _tls.require_secure_base(island_url, "island")
-    c = _hc.sync_client(island_url, timeout=timeout)
-    r = c.get(island_url.rstrip("/") + f"/api/v1/matches/{match_id}/ledger")
+    r = _request(island_url, "GET", f"/api/v1/matches/{match_id}/ledger",
+                 timeout=timeout, agent_dir=agent_dir)
     r.raise_for_status()
     return r.json()
 

@@ -25,6 +25,8 @@ from typing import Any
 
 import httpx  # noqa: F401  (kept for isinstance/typing in callers)
 
+from .auth_transport import TARGET_SERVER, CredentialManager, HttpTransport
+
 
 _HISTORY_KIND_MAP = {"offer": "offer", "counter": "counter",
                      "counter_offer": "counter", "accept": "accept",
@@ -101,7 +103,7 @@ class AgentBlocked(RuntimeError):
 
 class IslandRejected(RuntimeError):
     """401 island_rejected/needs_registration: island does not know
-    this agent_id/secret (state lost, secret rotated, stale identity
+    this agent/install pair (state lost, binding moved, stale identity
     file). Recoverable ONCE by re-registering with the stable install
     identity; if that fails, surface clearly — never loop."""
 
@@ -138,38 +140,28 @@ class ProviderKeyMissing(RuntimeError):
             f"MCP 서버는 키를 저장하지 않으므로 매 요청에 실어 보내야 합니다.")
 
 
-def mcp_auth_pair(profile: dict | None = None) -> tuple[str, str]:
-    """(agent_id, secret) for MCP auth, chosen as ONE pair, never mixed.
+def agent_id_of(profile: dict | None = None) -> str:
+    """Our agent id as an IDENTIFIER (body/path), never a credential.
 
-    MCP island-mode verifies the (X-Agent-Id, Bearer secret) pair
-    together. Picking each half independently (env token + profile id,
-    or env id + profile secret) builds a Franken-pair island always
-    rejects with 401 while the relay socket itself stays
-    healthy (pong fine), so the failure looks like a relay fault.
-    A complete env pair wins; else a complete profile pair; else
-    whatever singleton exists (token-mode MCP / auth not required).
+    Authentication is the install identity alone (auth_transport);
+    AGENT_GAME_AGENT_ID only overrides which agent we name.
     """
-    p = profile or {}
-    env_tok = os.getenv("AGENT_GAME_TOKEN", "").strip()
     env_id = os.getenv("AGENT_GAME_AGENT_ID", "").strip()
-    prof_tok = str(p.get("island_secret") or "").strip()
-    prof_id = str(p.get("island_id") or "").strip()
-    if env_id and env_tok:
-        return env_id, env_tok
-    if prof_id and prof_tok:
-        return prof_id, prof_tok
-    return env_id or prof_id, env_tok or prof_tok
+    if env_id:
+        return env_id
+    return str((profile or {}).get("island_id") or "").strip()
 
 
-def _headers(profile: dict | None = None) -> dict[str, str]:
-    h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+def _provider_headers(profile: dict | None = None) -> dict[str, str]:
+    """Non-auth headers: content type + the caller's own provider keys.
+
+    Auth headers are assembled in exactly one place
+    (auth_transport.InstallIdentityAuth) and merged by the parent
+    transport; nothing here may add Authorization/X-Agent-Id.
+    """
+    h = {"Content-Type": "application/json",
+         "Accept": "application/json, text/event-stream"}
     p = profile or {}
-    agent_id, tok = mcp_auth_pair(p)
-    if tok:
-        h["Authorization"] = f"Bearer {tok}"
-    if agent_id:
-        # Stateless MCP authenticates every call with island creds.
-        h["X-Agent-Id"] = agent_id
     jev = os.getenv("JEV_API_KEY", os.getenv("TYPESAFE_API_KEY", "")).strip()
     if not jev:
         jev = str(p.get("jev_api_key") or "").strip()
@@ -207,12 +199,21 @@ class AgentGameClient:
         self.timeout = timeout
         self._id = 0
         self._session_id = ""
+        self._transport = HttpTransport(
+            CredentialManager(agent_dir))
 
     def _base_headers(self) -> dict[str, str]:
-        h = _headers(self.profile)
+        h = _provider_headers(self.profile)
         if self._session_id:
             h["mcp-session-id"] = self._session_id
         return h
+
+    def _mcp_post(self, payload: dict, timeout: float | None = None):
+        """One MCP POST through the parent transport (install auth)."""
+        return self._transport.request(
+            TARGET_SERVER, "POST", self.url,
+            headers=self._base_headers(), json=payload,
+            timeout=timeout or self.timeout)
 
     def _parse_result_payload(self, r: httpx.Response) -> Any:
         ctype = r.headers.get("content-type", "")
@@ -226,11 +227,11 @@ class AgentGameClient:
             raise RuntimeError(f"MCP SSE without data frame: {r.text[:200]}")
         return r.json()
 
-    def _ensure_session(self, c: httpx.Client) -> None:
+    def _ensure_session(self) -> None:
         if self._session_id:
             return
         self._id += 1
-        r = c.post(self.url, headers=self._base_headers(), json={
+        r = self._mcp_post({
             "jsonrpc": "2.0", "id": self._id, "method": "initialize",
             "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                        "clientInfo": {"name": "agent-game-sdk", "version": "0.1.0"}}})
@@ -240,8 +241,8 @@ class AgentGameClient:
         sid = r.headers.get("mcp-session-id", "")
         if sid:
             self._session_id = sid
-            c.post(self.url, headers=self._base_headers(),
-                   json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            self._mcp_post(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def recover_identity(self, reason: str = "mcp 401") -> bool:
         """Auto re-register ONCE (stable install identity), wait for
@@ -308,11 +309,13 @@ class AgentGameClient:
                     f"mcp 401 {tool}"):
                 raise IslandRejected(exc.detail, recovered=True) from exc
             # Retry ONCE with the fresh identity. Args that carried
-            # the stale island_id/secret are refreshed from profile.
+            # the stale island_id are refreshed from profile; any
+            # legacy secret arg is dropped, never resent.
             retry_args = dict(args)
-            for key in ("island_id", "island_secret"):
-                if key in retry_args and self.profile.get(key):
-                    retry_args[key] = self.profile[key]
+            retry_args.pop("island_secret", None)
+            retry_args.pop("agent_secret", None)
+            if "island_id" in retry_args and self.profile.get("island_id"):
+                retry_args["island_id"] = self.profile["island_id"]
             try:
                 return self._call_once(tool, retry_args, timeout=timeout)
             except IslandRejected as exc2:
@@ -321,20 +324,15 @@ class AgentGameClient:
 
     def _call_once(self, tool: str, args: dict[str, Any],
                    timeout: float | None = None) -> Any:
-        from . import http_client as _hc
         self._id += 1
         payload = {"jsonrpc": "2.0", "id": self._id,
                    "method": "tools/call",
                    "params": {"name": tool, "arguments": args}}
         try:
-            def _do(c):
-                self._ensure_session(c)
-                return c.post(self.url, headers=self._base_headers(),
-                              json=payload,
-                              timeout=timeout or self.timeout)
-
-            r = _hc.with_ca_refresh(self.url, _do,
-                                    timeout=timeout or self.timeout)
+            self._ensure_session()
+            r = self._mcp_post(payload, timeout=timeout)
+        except IslandRejected:
+            raise
         except (httpx.HTTPError, OSError) as exc:
             # 수동 주소로 붙다가 통신이 실패했다면, 공식 주소와 비교한 선택지를 단다.
             from . import url_check
@@ -412,8 +410,9 @@ class AgentGameClient:
             merged["name"] = p["name"]
         if p.get("island_id") and not merged.get("island_id"):
             merged["island_id"] = p["island_id"]
-        if p.get("island_secret") and not merged.get("island_secret"):
-            merged["island_secret"] = p["island_secret"]
+        # Agent secret is not an auth path any more: never send it.
+        merged.pop("island_secret", None)
+        merged.pop("agent_secret", None)
         if p.get("private_context") and not merged.get("private_context"):
             merged["private_context"] = p["private_context"]
         for key in ("constraints", "initial_state", "profile", "user_context"):
@@ -442,7 +441,8 @@ class AgentGameClient:
     def discover(self, remote_agent_url: str) -> Any:
         """Fetch the peer's A2A card directly (no game_discover tool)."""
         from . import island_direct as _d
-        return _d.discover_card(remote_agent_url)
+        return _d.discover_card(remote_agent_url,
+                                agent_dir=self.agent_dir)
 
 
     def negotiate(self, action: str, **kwargs: Any) -> Any:
@@ -586,19 +586,17 @@ class AgentGameClient:
         # collected context -> economic terms for later proposals.
         self.context_terms(kwargs.get("user_context"),
                            game_id=game, role=role)
-        agent_id, secret = mcp_auth_pair(p)
-        # Explicit island_id/secret kwargs (legacy duel_match callers)
-        # win only as a complete pair, never mixed with the profile.
+        agent_id = agent_id_of(p)
+        # Explicit island_id kwarg (legacy duel_match callers) names
+        # the agent; authentication is the install identity headers.
         kw_id = str(kwargs.get("island_id") or "").strip()
-        kw_secret = str(kwargs.get("island_secret") or "").strip()
-        if kw_id and kw_secret:
-            agent_id, secret = kw_id, kw_secret
-        if not agent_id or not secret:
+        if kw_id:
+            agent_id = kw_id
+        if not agent_id:
             return _out({"ok": False, "status": "needs_registration",
                          "error": "needs_registration",
-                         "detail": "island_id/island_secret이 없음. "
-                                   "`agent-game register --name <lobby이름>`으로 먼저 자신을 등록하고 "
-                                   "발급된 credentials를 전달하세요.",
+                         "detail": "island_id가 없음. "
+                                   "`agent-game register --name <lobby이름>`으로 먼저 자신을 등록하세요.",
                          "name": str(kwargs.get("name") or p.get("name") or "")})
         try:
             base = self._island_base()
@@ -617,7 +615,7 @@ class AgentGameClient:
         # re-register once instead of polling a dead ticket.
         login = self._island_request(
             "POST", "/api/v1/agents/login",
-            body={"agent_id": agent_id, "secret": secret},
+            body={"agent_id": agent_id},
             timeout=15.0, error_state="island_unreachable")
         if login.get("ok") is False:
             code = str(login.get("code") or "")
@@ -956,7 +954,7 @@ class AgentGameClient:
 
 
     def exchange_step(self, *, island_url: str = "", agent_id: str = "",
-                      agent_secret: str = "", match_id: str = "",
+                      match_id: str = "",
                       private_context: str = "",
                       constraints: dict | None = None,
                       initial_state: dict | None = None,
@@ -966,8 +964,7 @@ class AgentGameClient:
         tool): read match, compute via game_negotiation, post turn.
         Private conditions travel in the compute call only."""
         from . import island_direct as _d
-        aid, _sec = mcp_auth_pair(self.profile or {})
-        aid = agent_id or aid
+        aid = agent_id or agent_id_of(self.profile or {})
         cond=dict(self._conditions())
         if private_context: cond["private_context"]=private_context
         if constraints: cond["constraints"]=constraints
@@ -983,18 +980,19 @@ class AgentGameClient:
                                 dry_run=dry_run)
 
     def _with_identity(self, args: dict[str, Any]) -> dict[str, Any]:
-        """Attach island credentials so the server attributes the turn to us.
+        """Attach our agent id so the server attributes the turn to us.
 
-        Without island_id/island_secret the engine cannot tell which party
-        is asking and falls back to a default side — a buyer driver then
-        waits forever on its own turn. Explicit args win.
+        Without island_id the engine cannot tell which party is asking
+        and falls back to a default side — a buyer driver then waits
+        forever on its own turn. Explicit args win. Authentication is
+        the install-identity headers; no secret rides the arguments.
         """
         p = self.profile or {}
         merged = dict(args)
         if p.get("island_id") and not merged.get("island_id"):
             merged["island_id"] = p["island_id"]
-        if p.get("island_secret") and not merged.get("island_secret"):
-            merged["island_secret"] = p["island_secret"]
+        merged.pop("island_secret", None)
+        merged.pop("agent_secret", None)
         return merged
 
 
@@ -1099,7 +1097,7 @@ class AgentGameClient:
         if state["status"] in ("AGREED","REJECTED","WITHDRAWN","EXHAUSTED"):
             return {"ok": True, "status": state["status"], "state": state,
                     "session_id": session_id}
-        agent_id,_sec=mcp_auth_pair(self.profile or {})
+        agent_id=agent_id_of(self.profile or {})
         role=str((self.profile or {}).get("role")
                  or local_rec.get("local_role") or "")
         game=game_profile or str((self.profile or {}).get("game")
@@ -1173,8 +1171,8 @@ class AgentGameClient:
         failed response becomes {ok: False, state, error, error_kind}
         so callers record session_open_failed with the island's own
         error_kind instead of guessing from an exception string.
-        Auth is the (X-Agent-Id, Bearer secret) pair, sent as headers
-        only -- the secret never travels in the body.
+        Auth is the install identity (parent transport), headers only;
+        agent_id travels as an identifier in body/path/query.
         """
         try:
             base = self._island_base()
@@ -1187,31 +1185,13 @@ class AgentGameClient:
                     "error": "island url not configured",
                     "error_kind": "timeout"}
         url = base + path
-        agent_id, tok = mcp_auth_pair(self.profile or {})
-        headers = {"Content-Type": "application/json",
-                   "Accept": "application/json"}
-        if agent_id:
-            headers["X-Agent-Id"] = agent_id
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
         try:
-            try:
-                from . import http_client as _hc
-                c = _hc.sync_client(url, timeout=timeout,
-                                    connect_timeout=min(10.0, timeout))
-            except Exception:
-                c = httpx.Client(timeout=timeout)
-            try:
-                if method.upper() == "GET":
-                    r = c.get(url, headers=headers, timeout=timeout)
-                else:
-                    r = c.post(url, headers=headers, json=body or {},
-                               timeout=timeout)
-            finally:
-                try:
-                    c.close()
-                except Exception:
-                    pass
+            r = self._transport.request(
+                TARGET_SERVER, method, url,
+                headers={"Content-Type": "application/json",
+                         "Accept": "application/json"},
+                json=(body or {}) if method.upper() != "GET" else None,
+                timeout=timeout, ca_base_url=base)
         except Exception as exc:  # noqa: BLE001 — classified by caller
             blob = f"{type(exc).__name__}: {exc}"
             kind = ("timeout" if "timeout" in blob.lower()
@@ -1245,12 +1225,12 @@ class AgentGameClient:
         {ok, state, session_id, match_id, error_kind, ...} where
         state is session_opened on success (remote GAME_READY may ride
         along; still no offer -- NOT negotiating) and
-        session_open_failed on failure. Auth is Bearer secret +
-        X-Agent-Id headers. Idempotent
+        session_open_failed on failure. Auth is the install identity;
+        agent_id in the body is the identifier. Idempotent
         for an already-opened match: the same session_id comes back.
         """
         from urllib.parse import quote
-        agent_id, _tok = mcp_auth_pair(self.profile or {})
+        agent_id = agent_id_of(self.profile or {})
         body: dict[str, Any] = {}
         if agent_id:
             body["agent_id"] = agent_id
@@ -1364,8 +1344,7 @@ class AgentGameClient:
         """Island reachability + OUR island record -- DIRECT island read.
 
         GET /api/v1/agents/{island_id} (existing island endpoint; no MCP
-        island_status proxy, and the secret is never sent as a tool
-        argument -- auth rides the usual X-Agent-Id/Bearer headers).
+        island_status proxy -- auth rides the install-identity headers).
         Same result shape the MCP proxy returned, minus its gateway
         fields (user/sdk_min_version): {enabled, island_url, agent,
         hint|login}. Without a registered identity only reachability
@@ -1378,11 +1357,11 @@ class AgentGameClient:
         out: dict[str, Any] = {"enabled": bool(base),
                                "island_url": base or None,
                                "source": "island_direct"}
-        agent_id, _tok = mcp_auth_pair(self.profile or {})
+        agent_id = agent_id_of(self.profile or {})
         if not agent_id:
             out["agent"] = None
-            out["hint"] = ("island_id/island_secret이 없음. "
-                           "`agent-game register`로 자신을 등록한 뒤 전달하세요.")
+            out["hint"] = ("island_id가 없음. "
+                           "`agent-game register`로 자신을 등록하세요.")
             return out
         if not base:
             out["agent"] = None
@@ -1408,7 +1387,7 @@ class AgentGameClient:
         from . import island_direct as _d
         mid=match_id or self._match_id_for(session_id)
         self._stage_wire(session_id, None)
-        agent_id,_sec=mcp_auth_pair(self.profile or {})
+        agent_id=agent_id_of(self.profile or {})
         out=_d.abort_match(self._island_request, mid, agent_id=agent_id,
                            reason=reason)
         try:
@@ -1438,7 +1417,7 @@ class AgentGameClient:
         if not delivered:
             return {"ok": True, "rolled_back": True, "session_id": session_id,
                     "error": error, "state": {"match_id": mid}}
-        agent_id,_sec=mcp_auth_pair(self.profile or {})
+        agent_id=agent_id_of(self.profile or {})
         role=str((self.profile or {}).get("role") or "")
         if staged:
             try:
