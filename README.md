@@ -238,7 +238,11 @@ proposals referencing the island-issued `session_id`.
 그러면 island `http://127.0.0.1:8001`, game-mcp
 `http://127.0.0.1:8899/mcp`가 config의 배포 주소와 `agent.yaml`의
 주소보다 우선해 강제 적용된다(dev 주소는 `agent.yaml`에 기록되지
-않으므로 `run`으로 되돌리면 배포 주소로 복귀한다). 일회성으로는
+않으므로 `run`으로 되돌리면 배포 주소로 복귀한다). 다른 PC에서
+내부망으로 dev 서버에 붙으려면 `config.yaml`의 `dev_host`에 서버 PC의
+내부망 주소(호스트만, 스킴/포트/경로 없이)를 적는다 — `dev`일 때만
+island `http://<dev_host>:8001`, game-mcp `http://<dev_host>:8899/mcp`가
+되고, 비어 있으면 `127.0.0.1`, `run`에서는 무시된다. 일회성으로는
 환경변수로 덮을 수 있다:
 
 ```bash

@@ -3,9 +3,12 @@
 Rules (deliberate, no silent downgrade):
 
   * ``https://`` is the only accepted scheme for a non-loopback address.
-    Plain ``http://`` is refused with a readable error. The only exception
-    is a loopback host (127.0.0.0/8, ::1, localhost), which is how the local
-    MCP server is reached.
+    Plain ``http://`` is refused with a readable error. The exceptions are
+    a loopback host (127.0.0.0/8, ::1, localhost), which is how the local
+    MCP server is reached, and — in ``run_mode=dev`` only — the exact
+    ``dev_host`` from config.yaml (the dev server PC on the LAN), for the
+    island/MCP/relay server endpoints only. Peer-direct/A2A bases never
+    get the dev_host plaintext exception: direct stays island-CA mTLS.
   * Trust is scoped by path. Tunnel entry points (island/MCP https,
     relay wss) verify with the SYSTEM store only — the tunnel presents
     a public certificate. The island CA bundle
@@ -101,13 +104,31 @@ def _local_mcp_allowed() -> bool:
     return _endpoints.dev_mode()
 
 
+def _is_dev_host(host: str) -> bool:
+    """True when host is exactly config's dev_host and mode is dev.
+
+    This is the LAN-dev plaintext exception: another PC reaching the dev
+    server (island/MCP/relay) over plain http/ws on the internal network.
+    Run mode never matches (dev_host ignored, not even validated), and a
+    different LAN host never matches — the exception is one named host.
+    """
+    h = (host or "").strip().lower().rstrip(".").strip("[]")
+    if not h or is_loopback_host(h):
+        return False
+    from . import endpoints as _endpoints
+
+    effective = _endpoints.effective_dev_host()
+    return bool(effective) and h == effective.strip("[]").lower()
+
+
 def require_mcp_url(url: str) -> str:
     """The MCP server is REMOTE: https only, no local install/start path.
 
     Plain http to loopback survives only behind an explicit development
     opt-in (run_mode=dev, or AGENT_GAME_ALLOW_LOCAL_MCP=1) and is logged
-    as a warning. There is no automatic local server, no loopback
-    fallback, and no silent downgrade.
+    as a warning. Plain http to the exact config dev_host survives only
+    in run_mode=dev (LAN dev server on another PC). There is no automatic
+    local server, no loopback fallback, and no silent downgrade.
     """
     text = (url or "").strip()
     if not text:
@@ -126,6 +147,9 @@ def require_mcp_url(url: str) -> str:
         if is_loopback_host(host) and dev:
             _warn_local_mcp(text)
             return text
+        if _is_dev_host(host):
+            _warn_local_mcp(text)
+            return text
         if is_loopback_host(host):
             raise TlsError(
                 "MCP는 원격 HTTPS 서버입니다. http://127.0.0.1 MCP를 로컬에 띄우는 "
@@ -133,7 +157,9 @@ def require_mcp_url(url: str) -> str:
                 "운영은 --mcp-url https://<호스트>/mcp 를 쓰세요.")
         raise TlsError(
             f"MCP는 https://만 허용합니다 (got http://{host}). "
-            "원격 MCP 주소를 --mcp-url https://<호스트>/mcp 로 받으세요.")
+            "원격 MCP 주소를 --mcp-url https://<호스트>/mcp 로 받으세요. "
+            "내부망 dev 서버라면 config.yaml에 run_mode: dev와 "
+            "dev_host: \"<서버-PC-내부-IP>\"를 적으세요.")
     raise TlsError(f"MCP 주소 스킴을 알 수 없습니다: {text}")
 
 
@@ -152,10 +178,17 @@ def _warn_local_mcp(url: str) -> None:
         url, LOCAL_MCP_ENV)
 
 
+# Server endpoints that may use the dev_host plaintext exception.
+# Peer/card bases are deliberately absent: direct A2A stays mTLS.
+_DEV_PLAINTEXT_WHAT = ("island", "mcp", "server")
+
+
 def require_secure_base(url: str, what: str = "server") -> str:
     """Return the URL unchanged, or raise TlsError explaining the fix.
 
-    Loopback plain HTTP is the single exception (local MCP server).
+    Plain HTTP exceptions: loopback (local dev server), and — for the
+    island/MCP/server endpoints only, in run_mode=dev — the exact
+    config dev_host (dev server PC on the LAN, reached from another PC).
     """
     text = (url or "").strip()
     if not text:
@@ -170,9 +203,12 @@ def require_secure_base(url: str, what: str = "server") -> str:
     if scheme == "http":
         if is_loopback_host(host):
             return text
+        if what.strip().lower() in _DEV_PLAINTEXT_WHAT and _is_dev_host(host):
+            return text
         raise TlsError(
             f"{what} address must be https:// (got http://{host}). "
-            f"평문 HTTP는 루프백(127.0.0.1/localhost)에서만 허용됩니다. "
+            f"평문 HTTP는 루프백(127.0.0.1/localhost)과, run_mode=dev에서 "
+            f"config.yaml dev_host로 지정한 내부망 dev 서버에서만 허용됩니다. "
             f"운영자에게 TLS 주소(https)를 받아 --{what.lower().replace(' ', '-')}-url "
             f"에 넣으세요. TLS를 끄는 대체 경로는 없습니다.")
     raise TlsError(f"{what} address must use http(s): {text}")
@@ -318,11 +354,21 @@ def build_context(url: str = "", *, pin: str = "", extra_ca: str = "",
 
 def verify_for(url: str, *, trust: str = TRUST_SYSTEM,
                client_cert: tuple[str, str] | None = None):
-    """httpx ``verify`` value for a base URL (SSLContext or False for loopback)."""
+    """httpx ``verify`` value for a base URL (SSLContext or False for plain).
+
+    Plain http is loopback, or the exact dev_host in run_mode=dev for
+    server (system-trust) calls. Direct peer trust never rides plain
+    http to a non-loopback host — that path is island-CA mTLS.
+    """
     text = require_secure_base(url)
     parts = urlsplit(text)
     if (parts.scheme or "").lower() == "http":
-        return False  # loopback only, enforced above
+        if trust == TRUST_DIRECT and not is_loopback_host(parts.hostname or ""):
+            raise TlsError(
+                f"direct peer address must be https:// (got {text}). "
+                "dev_host 평문 예외는 island/MCP/relay 서버 연결 전용이며, "
+                "피어 직접 연결은 island CA mTLS(https)만 허용됩니다.")
+        return False  # loopback / dev_host server, enforced above
     return build_context(text, trust=trust, client_cert=client_cert)
 
 
@@ -446,6 +492,10 @@ def describe(url: str) -> dict:
         return {"url": text, "scheme": "http",
                 "verify": "loopback-dev-flag" if dev else "refused",
                 "ca_bundle": None, "pin": False, "loopback": True}
+    if scheme == "http" and _is_dev_host(host):
+        return {"url": text, "scheme": "http",
+                "verify": "dev-host-plaintext",
+                "ca_bundle": None, "pin": False, "loopback": False}
     return {"url": text, "scheme": scheme or None, "verify": "refused",
             "ca_bundle": ca_bundle() or None, "pin": bool(pin_value()),
             "loopback": is_loopback_host(host)}
@@ -455,7 +505,8 @@ def ws_url_for_http(url: str) -> str:
     """Relay WebSocket URL for an island base URL.
 
     https -> wss. A plain http island is accepted ONLY when it is loopback
-    (local development), converted to ws and warned about once; a public
+    (local development) or the exact config dev_host in run_mode=dev
+    (LAN dev server), converted to ws and warned about once; any other
     host on http is refused.
     """
     text = (url or "").strip().rstrip("/")
@@ -465,12 +516,13 @@ def ws_url_for_http(url: str) -> str:
     if scheme == "https":
         return "wss://" + text[len("https://"):] + "/relay/ws"
     if scheme == "http":
-        if is_loopback_host(host):
+        if is_loopback_host(host) or _is_dev_host(host):
             _warn_plaintext_loopback_relay(f"ws://{host}:{port_of(text)}/relay/ws")
             return "ws://" + text[len("http://"):] + "/relay/ws"
         raise TlsError(
             f"릴레이는 wss://만 허용합니다 (island 주소가 http://{host}). "
-            f"평문 릴레이는 루프백(127.0.0.1/localhost/::1)만 예외입니다. "
+            f"평문 릴레이는 루프백(127.0.0.1/localhost/::1)과 run_mode=dev의 "
+            f"config.yaml dev_host만 예외입니다. "
             f"island를 TLS(https)로 노출하고 등록 응답의 relay.ws_url(wss)을 쓰세요. "
             f"ws:// 폴백은 없습니다.")
     raise TlsError(f"island 주소 스킴을 알 수 없습니다: {text}")
@@ -492,11 +544,12 @@ def _warn_plaintext_loopback_relay(ws_url: str) -> None:
 
 
 def require_wss(url: str) -> str:
-    """Accept wss://; accept ws:// only on a loopback host (with a warning).
+    """Accept wss://; accept ws:// only on loopback/dev_host (with a warning).
 
-    A public host on ws:// is refused when the relay is set up, so a
-    misconfigured deployment stops at startup instead of carrying negotiation
-    traffic in the clear.
+    The dev_host exception is the exact config dev_host in run_mode=dev
+    (LAN dev island relay). A public host on ws:// is refused when the
+    relay is set up, so a misconfigured deployment stops at startup
+    instead of carrying negotiation traffic in the clear.
     """
     text = (url or "").strip()
     parts = urlsplit(text)
@@ -505,16 +558,18 @@ def require_wss(url: str) -> str:
     if scheme == "wss":
         return text
     if scheme == "ws":
-        if is_loopback_host(host):
+        if is_loopback_host(host) or _is_dev_host(host):
             _warn_plaintext_loopback_relay(text)
             return text
         raise TlsError(
             f"공인 호스트로의 ws:// 릴레이는 거부합니다 ({host}). "
             f"운영 배포는 wss://만 허용됩니다 — island가 TLS를 종료하는 "
-            f"wss 주소를 받으세요. 평문 예외는 127.0.0.1/localhost/::1 뿐입니다.")
+            f"wss 주소를 받으세요. 평문 예외는 127.0.0.1/localhost/::1과 "
+            f"run_mode=dev의 config.yaml dev_host 뿐입니다.")
     raise TlsError(
         f"릴레이 소켓은 ws(s)://여야 합니다 (got {scheme or 'none'}://). "
-        f"공인 호스트는 wss://만, 루프백만 ws:// 예외입니다.")
+        f"공인 호스트는 wss://만, 루프백과 run_mode=dev의 dev_host만 "
+        f"ws:// 예외입니다.")
 
 
 def is_cert_verify_error(exc: BaseException) -> bool:

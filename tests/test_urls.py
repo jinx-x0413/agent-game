@@ -17,7 +17,7 @@ from unittest import mock
 
 import yaml
 
-from agent_game_sdk import endpoints, installer, tls, url_check, updates
+from agent_game_sdk import endpoints, installer, relay, tls, url_check, updates
 from agent_game_sdk import agent as agent_mod
 
 MANUAL_ISLAND = "https://my-island.example:8443"
@@ -237,13 +237,16 @@ class TestRunMode(unittest.TestCase):
     .env 파일은 읽지 않는다.
     """
 
-    def _config_env(self, tmp: str, run_mode_value=None, env_run_mode=None):
+    def _config_env(self, tmp: str, run_mode_value=None, env_run_mode=None,
+                    dev_host_value=None):
         config = Path(tmp) / "config.yaml"
         data = {"island_url": "https://deployed.example/island",
                 "mcp_url": "https://deployed.example/mcp",
                 "endpoints_version": "test-1"}
         if run_mode_value is not None:
             data["run_mode"] = run_mode_value
+        if dev_host_value is not None:
+            data["dev_host"] = dev_host_value
         config.write_text(yaml.safe_dump(data), encoding="utf-8")
         env = {"AGENT_GAME_CONFIG": str(config)}
         if env_run_mode is not None:
@@ -268,6 +271,7 @@ class TestRunMode(unittest.TestCase):
                 self.skipTest(f"{rel} 없음(패키징 환경)")
             data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             self.assertEqual(data.get("run_mode"), "run", rel)
+            self.assertEqual(data.get("dev_host"), "", rel)
 
     def test_no_run_mode_in_config_defaults_to_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,6 +334,167 @@ class TestRunMode(unittest.TestCase):
             out = endpoints.sync_profile(tmp)
             self.assertIn("skipped", out["endpoints"])
             self.assertEqual(profile.read_text(encoding="utf-8"), before)
+
+    def test_dev_with_dev_host_forces_lan_endpoints(self):
+        # 다른 PC에서 내부망 dev 서버로: island/MCP/relay 전부 dev_host.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._config_env(tmp, run_mode_value="dev",
+                                   dev_host_value="dev-server.local")
+            env["AGENT_GAME_MCP_URL"] = "https://stale.example/mcp"
+            self._patched(env)
+            self.assertEqual(endpoints.dev_host(), "dev-server.local")
+            self.assertEqual(endpoints.effective_dev_host(),
+                             "dev-server.local")
+            self.assertEqual(endpoints.official("island"),
+                             "http://dev-server.local:8001")
+            self.assertEqual(endpoints.official("mcp"),
+                             "http://dev-server.local:8899/mcp")
+            self.assertEqual(agent_mod.island_url({"island_url": MANUAL_ISLAND}),
+                             "http://dev-server.local:8001")
+            self.assertEqual(agent_mod.mcp_url({"mcp_url": MANUAL_MCP}),
+                             "http://dev-server.local:8899/mcp")
+            desc = endpoints.describe()
+            self.assertEqual(desc["dev_host"], "dev-server.local")
+            self.assertEqual(desc["island_url"],
+                             "http://dev-server.local:8001")
+            # relay: island에서 유도 + island가 건넨 ws 둘 다 dev_host.
+            self.assertEqual(
+                relay.relay_socket_url(
+                    {}, island_url=endpoints.official("island")),
+                "ws://dev-server.local:8001/relay/ws")
+            self.assertEqual(
+                relay.relay_socket_url(
+                    {"relay": {"ws_url":
+                               "ws://dev-server.local:8001/relay/ws"}},
+                    island_url=endpoints.official("island")),
+                "ws://dev-server.local:8001/relay/ws")
+            # 이전 run 등록에서 남은 공개 relay 호스트는 stale로 버리고 유도.
+            self.assertEqual(
+                relay.relay_socket_url(
+                    {"relay": {"ws_url":
+                               "wss://deployed.example/relay/ws"}},
+                    island_url=endpoints.official("island")),
+                "ws://dev-server.local:8001/relay/ws")
+            # dev 주소는 agent.yaml에 기록되지 않는다.
+            profile = _write_profile(
+                tmp, island_url="https://deployed.example/island",
+                mcp_url="https://deployed.example/mcp")
+            before = profile.read_text(encoding="utf-8")
+            out = endpoints.sync_profile(tmp)
+            self.assertEqual(out["island_url"],
+                             "http://dev-server.local:8001")
+            self.assertEqual(out["mcp_url"],
+                             "http://dev-server.local:8899/mcp")
+            self.assertEqual(profile.read_text(encoding="utf-8"), before)
+
+    def test_env_dev_uses_config_dev_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(
+                tmp, run_mode_value="run", env_run_mode="dev",
+                dev_host_value="dev-server.local"))
+            self.assertEqual(endpoints.official("mcp"),
+                             "http://dev-server.local:8899/mcp")
+
+    def test_dev_empty_dev_host_stays_loopback(self):
+        for value in ("", "   "):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._patched(self._config_env(
+                    tmp, run_mode_value="dev", dev_host_value=value))
+                self.assertEqual(endpoints.dev_host(), "")
+                self.assertEqual(endpoints.official("island"),
+                                 "http://127.0.0.1:8001")
+                self.assertEqual(endpoints.official("mcp"),
+                                 "http://127.0.0.1:8899/mcp")
+
+    def test_run_ignores_dev_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(
+                tmp, run_mode_value="run",
+                dev_host_value="dev-server.local"))
+            self.assertEqual(endpoints.effective_dev_host(), "")
+            self.assertEqual(endpoints.official("island"),
+                             "https://deployed.example/island")
+            self.assertEqual(endpoints.official("mcp"),
+                             "https://deployed.example/mcp")
+            self.assertEqual(agent_mod.island_url({}),
+                             "https://deployed.example/island")
+            # run에서는 평문 예외도 없다.
+            with self.assertRaises(tls.TlsError):
+                tls.require_mcp_url("http://dev-server.local:8899/mcp")
+            with self.assertRaises(tls.TlsError):
+                tls.require_secure_base("http://dev-server.local:8001",
+                                        "island")
+            with self.assertRaises(tls.TlsError):
+                tls.require_wss("ws://dev-server.local:8001/relay/ws")
+        # run에서는 잘못된 dev_host도 검증하지 않는다(무시 원칙).
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(
+                tmp, run_mode_value="run",
+                dev_host_value="http://bad.example:8001/path"))
+            self.assertEqual(endpoints.official("mcp"),
+                             "https://deployed.example/mcp")
+            self.assertEqual(endpoints.describe()["dev_host"], "")
+
+    def test_invalid_dev_host_fails_clearly_in_dev(self):
+        for value in ("http://dev-server.local", "dev-server.local:8001",
+                      "dev-server.local/island", "dev server.local",
+                      "0.0.0.0", "::", "<서버-PC-내부-IP>", 1234):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._patched(self._config_env(
+                    tmp, run_mode_value="dev", dev_host_value=value))
+                with self.assertRaises(endpoints.EndpointsNotConfigured,
+                                       msg=repr(value)):
+                    endpoints.official("island")
+                with self.assertRaises(endpoints.EndpointsNotConfigured,
+                                       msg=repr(value)):
+                    agent_mod.mcp_url({})
+
+    def test_dev_host_normalizes_host_only_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(
+                tmp, run_mode_value="dev",
+                dev_host_value="  Dev-Server.LOCAL. "))
+            self.assertEqual(endpoints.dev_host(), "dev-server.local")
+            self.assertEqual(endpoints.official("island"),
+                             "http://dev-server.local:8001")
+
+    def test_dev_dev_host_plain_http_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._patched(self._config_env(
+                tmp, run_mode_value="dev",
+                dev_host_value="dev-server.local"))
+            self.assertEqual(
+                tls.require_mcp_url("http://dev-server.local:8899/mcp"),
+                "http://dev-server.local:8899/mcp")
+            self.assertEqual(
+                tls.require_secure_base("http://dev-server.local:8001",
+                                        "island"),
+                "http://dev-server.local:8001")
+            self.assertEqual(
+                tls.ws_url_for_http("http://dev-server.local:8001"),
+                "ws://dev-server.local:8001/relay/ws")
+            self.assertEqual(
+                tls.require_wss("ws://dev-server.local:8001/relay/ws"),
+                "ws://dev-server.local:8001/relay/ws")
+            self.assertIs(
+                tls.verify_for("http://dev-server.local:8001"), False)
+            # 다른 LAN 호스트는 예외가 아니다.
+            with self.assertRaises(tls.TlsError):
+                tls.require_mcp_url("http://other.local:8899/mcp")
+            with self.assertRaises(tls.TlsError):
+                tls.require_secure_base("http://other.local:8001", "island")
+            with self.assertRaises(tls.TlsError):
+                tls.require_wss("ws://other.local:8001/relay/ws")
+            # 피어 직접/A2A는 dev_host라도 평문 금지(mTLS 유지).
+            with self.assertRaises(tls.TlsError):
+                tls.require_secure_base("http://dev-server.local:413",
+                                        "peer direct")
+            with self.assertRaises(tls.TlsError):
+                tls.require_secure_base("http://dev-server.local:413",
+                                        "peer A2A")
+            with self.assertRaises(tls.TlsError):
+                tls.verify_for("http://dev-server.local:413",
+                               trust=tls.TRUST_DIRECT)
 
     def test_dev_allows_plain_http_loopback_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:

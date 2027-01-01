@@ -32,6 +32,10 @@
     `http://127.0.0.1:8899/mcp` 가 config 의 배포 주소와 agent.yaml 의
     주소보다 우선해 강제 적용된다(낡은 배포 주소로 붙는 사고 방지).
     dev 주소는 실행 중에만 쓰이고 agent.yaml 에 기록되지 않는다.
+  - 다른 PC에서 내부망으로 dev 서버에 붙으려면 config 의 `dev_host` 에
+    서버 PC 내부망 주소(호스트만)를 적는다. `run_mode=dev` 일 때만
+    island `http://<dev_host>:8001`, game-mcp `http://<dev_host>:8899/mcp`
+    가 되고, 비어 있으면 127.0.0.1, `run` 에서는 무시된다.
   - 일회성 오버라이드: 환경변수 `RUN_MODE=dev|run` 이 config 보다 우선한다.
     `.env` 파일은 읽지 않는다(서버 레포 전용 규약).
   - 우선순위: `RUN_MODE` 환경변수 > config `run_mode` > `run` 기본값.
@@ -64,11 +68,14 @@ CONFIG_FILE_NAME = "config.yaml"
 RUN_MODE_ENV = "RUN_MODE"
 RUN_MODES = ("run", "dev")
 DEFAULT_RUN_MODE = "run"
-# dev 강제 주소: 로컬 island(:8001) + 로컬 game-mcp(:8899, agent-game-mcp
-# Dockerfile/run.sh 의 MCP_PORT 기본값).
-DEV_ISLAND_URL = "http://127.0.0.1:8001"
-DEV_MCP_URL = "http://127.0.0.1:8899/mcp"
-_DEV_URLS = {"island": DEV_ISLAND_URL, "mcp": DEV_MCP_URL}
+# dev 강제 주소: island(:8001) + game-mcp(:8899, agent-game-mcp
+# Dockerfile/run.sh 의 MCP_PORT 기본값). 호스트는 config 의 dev_host
+# (비어 있으면 루프백) — 아래 상수는 dev_host 가 비었을 때의 기본값이다.
+DEV_DEFAULT_HOST = "127.0.0.1"
+DEV_ISLAND_PORT = 8001
+DEV_MCP_PORT = 8899
+DEV_ISLAND_URL = f"http://{DEV_DEFAULT_HOST}:{DEV_ISLAND_PORT}"
+DEV_MCP_URL = f"http://{DEV_DEFAULT_HOST}:{DEV_MCP_PORT}/mcp"
 
 TEST_HOOK_ENV = "AGENT_GAME_ALLOW_TEST_ENDPOINTS"
 PLACEHOLDER_MARKERS = (".invalid",)
@@ -98,6 +105,59 @@ def _validate_run_mode(value: Any, source: str) -> str:
             f"'run'(배포 주소) 또는 'dev'(로컬 주소) 중 하나여야 합니다"
         )
     return value.strip().lower()
+
+
+def _validate_dev_host(value: Any, source: str) -> str:
+    """dev_host 검증/정규화: 호스트만 받는다(스킴/포트/경로 거부).
+
+    빈 값/None 은 "" (루프백 기본값). 호스트명·IPv4·IPv6 리터럴만
+    허용하고, 소문자화·끝 점 제거·IPv6 대괄호 제거로 정규화한다.
+    잘못된 값은 명확한 오류로 실패한다 — 조용히 루프백으로 떨어지면
+    다른 PC에서 엉뚱한 머신에 붙는 사고가 된다.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise EndpointsNotConfigured(
+            f"{source} 값이 잘못됐습니다: {value!r} — 호스트 문자열"
+            "(서버 PC 내부망 주소)만 적으세요. 비우면 127.0.0.1 입니다")
+    text = value.strip()
+    if not text:
+        return ""
+    def _bad(why: str) -> EndpointsNotConfigured:
+        return EndpointsNotConfigured(
+            f"{source} 값이 잘못됐습니다: {value!r} — {why}. "
+            "스킴/포트/경로 없이 호스트만 적으세요"
+            "(예: dev_host: \"<서버-PC-내부-IP>\"). 비우면 127.0.0.1 입니다")
+    if "://" in text or "/" in text or "?" in text or "#" in text \
+            or "@" in text or any(c.isspace() for c in text):
+        raise _bad("스킴/경로/공백이 섞여 있습니다")
+    host = text
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]")):
+            raise _bad("대괄호가 짝이 맞지 않습니다")
+        host = host[1:-1]
+    host = host.rstrip(".").lower()
+    if not host:
+        raise _bad("호스트가 비어 있습니다")
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.is_unspecified:
+            raise _bad("0.0.0.0/:: 는 바인드 주소라 접속 주소로 쓸 수 없습니다")
+        return str(ip)
+    if ":" in host:
+        # 콜론 하나 = 포트 섞임, 여러 개 = 잘못된 IPv6.
+        raise _bad("포트가 섞여 있거나 IPv6 주소가 잘못됐습니다"
+                   "(포트는 island 8001/game-mcp 8899 고정)")
+    import re
+    label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    if len(host) > 253 or not re.fullmatch(rf"{label}(?:\.{label})*", host):
+        raise _bad("호스트명 형식이 아닙니다")
+    return host
 
 
 def _env_on(name: str) -> bool:
@@ -200,26 +260,30 @@ def _config_data() -> dict[str, Any] | None:
     return data
 
 
-_RUN_MODE_CACHE: dict[str, Any] = {"path": None, "mtime": None, "value": None}
+_RUN_MODE_CACHE: dict[str, Any] = {
+    "path": None, "mtime": None, "value": None, "dev_host": None,
+    "config_path": None}
 
 
-def _config_run_mode() -> str | None:
-    """config.yaml 의 run_mode (없으면 None).
+def _config_mode_fields() -> tuple[str | None, Any, str]:
+    """(config run_mode, config dev_host 원값, config 경로 문자열).
 
     주소 키(island_url/mcp_url) 검증과는 분리한다 — agent.yaml 에 주소가
     이미 있는 사용자는 config 주소 키가 깨져 있어도 모드 판정에서 막히지
     않는다. run_mode 값 자체가 잘못됐으면 여기서 오류로 실패한다.
+    dev_host 는 원값만 돌려준다: 검증은 dev 모드에서 실제로 쓸 때만
+    한다(run 에서는 dev_host 를 무시하므로 잘못된 값도 막지 않는다).
     """
     path = _find_config_path()
     if path is None:
-        return None
+        return None, None, ""
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = None
     cached = _RUN_MODE_CACHE
     if cached["path"] == str(path) and cached["mtime"] == mtime:
-        return cached["value"]
+        return cached["value"], cached["dev_host"], cached["config_path"]
     import yaml
 
     try:
@@ -235,7 +299,13 @@ def _config_run_mode() -> str | None:
     cached["path"] = str(path)
     cached["mtime"] = mtime
     cached["value"] = result
-    return result
+    cached["dev_host"] = data.get("dev_host")
+    cached["config_path"] = str(path)
+    return result, cached["dev_host"], str(path)
+
+
+def _config_run_mode() -> str | None:
+    return _config_mode_fields()[0]
 
 
 def run_mode() -> str:
@@ -254,6 +324,48 @@ def dev_mode() -> bool:
     return run_mode() == "dev"
 
 
+def dev_host() -> str:
+    """config.yaml 의 dev_host (검증/정규화 완료, 비어 있으면 "").
+
+    모드와 무관하게 설정값 자체를 돌려준다. 잘못된 값은
+    EndpointsNotConfigured 로 실패한다.
+    """
+    _mode, raw, path = _config_mode_fields()
+    source = f"config.yaml 의 dev_host ({path})" if path else "dev_host"
+    return _validate_dev_host(raw, source)
+
+
+def effective_dev_host() -> str:
+    """지금 dev 엔드포인트에 쓸 호스트. dev 가 아니면 "" (무시).
+
+    dev 인데 dev_host 가 비어 있으면 루프백 기본값이다. run 에서는
+    dev_host 를 검증조차 하지 않는다(공개 URL 그대로 쓰는 원칙).
+    """
+    if not dev_mode():
+        return ""
+    return dev_host() or DEV_DEFAULT_HOST
+
+
+def _host_for_url(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def dev_url(kind: str) -> str:
+    """kind='island'|'mcp' 의 dev 강제 주소 (dev_host 반영)."""
+    host = _host_for_url(effective_dev_host() or DEV_DEFAULT_HOST)
+    if kind == "island":
+        return f"http://{host}:{DEV_ISLAND_PORT}"
+    return f"http://{host}:{DEV_MCP_PORT}/mcp"
+
+
+def dev_island_url() -> str:
+    return dev_url("island")
+
+
+def dev_mcp_url() -> str:
+    return dev_url("mcp")
+
+
 def _effective(kind: str) -> str:
     """kind='island'|'mcp' 의 공식 주소.
 
@@ -262,7 +374,7 @@ def _effective(kind: str) -> str:
     등) 상수가 이기고, 아니면 config.yaml 값, 없으면 상수(fallback) 순이다.
     """
     if dev_mode():
-        return _DEV_URLS[kind]
+        return dev_url(kind)
     constant = OFFICIAL_ISLAND_URL if kind == "island" else OFFICIAL_MCP_URL
     default = _DEFAULT_ISLAND_URL if kind == "island" else _DEFAULT_MCP_URL
     if constant != default:
@@ -311,6 +423,7 @@ def describe() -> dict[str, Any]:
     mcp = _effective("mcp")
     return {
         "run_mode": run_mode(),
+        "dev_host": effective_dev_host(),
         "island_url": island,
         "mcp_url": mcp,
         "endpoints_version": _effective_version(),
@@ -352,8 +465,8 @@ def sync_profile(adir: Path | str | None = None, *, only_official_defaults: bool
         return {
             "endpoints": "skipped (run_mode=dev: 로컬 주소는 실행 중에만 적용, "
                          "agent.yaml 에 기록하지 않음)",
-            "island_url": DEV_ISLAND_URL,
-            "mcp_url": DEV_MCP_URL,
+            "island_url": dev_island_url(),
+            "mcp_url": dev_mcp_url(),
             "kept": [],
             "changed": [],
             "relay_cleared": [],
@@ -448,7 +561,10 @@ __all__ = [
     "CONFIG_ENV",
     "CONFIG_FILE_NAME",
     "DEFAULT_RUN_MODE",
+    "DEV_DEFAULT_HOST",
+    "DEV_ISLAND_PORT",
     "DEV_ISLAND_URL",
+    "DEV_MCP_PORT",
     "DEV_MCP_URL",
     "ENDPOINTS_VERSION",
     "EndpointsNotConfigured",
@@ -459,7 +575,12 @@ __all__ = [
     "RUN_MODE_ENV",
     "TEST_HOOK_ENV",
     "describe",
+    "dev_host",
+    "dev_island_url",
+    "dev_mcp_url",
     "dev_mode",
+    "dev_url",
+    "effective_dev_host",
     "is_official",
     "is_placeholder",
     "island_url",

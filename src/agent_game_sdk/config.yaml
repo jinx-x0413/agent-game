@@ -8,6 +8,10 @@
 # dev로 바꾸면 island http://127.0.0.1:8001, game-mcp
 # http://127.0.0.1:8899/mcp 가 아래 주소와 agent.yaml 주소보다 우선해
 # 강제 적용된다(로컬 개발용; agent.yaml에는 기록되지 않는다).
+# 다른 PC에서 내부망으로 dev 서버에 붙으려면 dev_host에 서버 PC의
+# 내부망 주소(호스트만, 예: dev_host: "<서버-PC-내부-IP>")를 적는다.
+# dev_host는 run_mode=dev일 때만 쓰이고(run에서는 무시), 비어 있으면
+# 127.0.0.1이다. 스킴/포트/경로는 적지 않는다(포트는 8001/8899 고정).
 # 개발 전환은 run_mode만 바꾼다. 아래 island_url/mcp_url은 그대로 둔다.
 # 일회성으로는 RUN_MODE=dev 환경변수로 덮을 수 있다(.env는 읽지 않는다).
 # 우선순위: RUN_MODE 환경변수 > 이 run_mode > run 기본값.
@@ -16,6 +20,7 @@
 # 파일이 패키지에 안 실리므로, 이 사본이 fallback으로 쓰인다.
 # 루트 config.yaml이 있으면 루트 파일이 이 사본보다 우선한다.
 run_mode: run
+dev_host: ""
 island_url: "https://fairly-meter-ext-bright.trycloudflare.com/island"
 mcp_url: "https://fairly-meter-ext-bright.trycloudflare.com/mcp"
 endpoints_version: "2026-12-13.1"

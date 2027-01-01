@@ -56,7 +56,7 @@ def mcp_url(prof: dict | None = None) -> str:
     from . import endpoints as _endpoints
 
     if _endpoints.dev_mode():
-        return _endpoints.DEV_MCP_URL
+        return _endpoints.dev_mcp_url()
     url = (os.getenv("AGENT_GAME_MCP_URL", "") or "").strip()
     if not url:
         url = str((prof or {}).get("mcp_url") or "").strip()
@@ -75,7 +75,7 @@ def island_url(prof: dict | None = None) -> str:
     from . import endpoints as _endpoints
 
     if _endpoints.dev_mode():
-        return _endpoints.DEV_ISLAND_URL
+        return _endpoints.dev_island_url()
     url = str((prof or {}).get("island_url") or "").strip()
     if not url:
         url = _endpoints.official("island")
